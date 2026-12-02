@@ -41,6 +41,7 @@ import importlib
 from .data import get_data_splits, load_split
 from .models import BaseEcDNAModel, ModelTrainer
 from .predict import UnifiedPredictor, predict
+from .preprocessing import predict_input
 from .utils import RANDOM_SEED, set_random_seed
 
 # Model classes are resolved lazily (PEP 562). On macOS both torch and xgboost
@@ -91,6 +92,7 @@ __all__ = [
     # Predict
     "UnifiedPredictor",
     "predict",
+    "predict_input",
     # Utils
     "set_random_seed",
     "RANDOM_SEED",
