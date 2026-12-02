@@ -1,9 +1,18 @@
-from pydantic import BaseModel
-from typing import Optional, Dict, Any, List
+from pydantic import BaseModel, Field
+from typing import Optional, Dict, Any, List, Literal
 from datetime import datetime
 
 class JobCreate(BaseModel):
     pass
+
+class PreprocessRequest(BaseModel):
+    input_path: str = Field(..., min_length=1, description="ASCN result directory on the API server")
+    gene_build: Literal["hg19", "hg38"] = "hg38"
+    extra_info: Optional[str] = Field(default=None, min_length=1, description="Metadata CSV path on the API server")
+    overlap: float = Field(default=1.0, ge=0, le=1, allow_inf_nan=False)
+
+class PreprocessPredictRequest(PreprocessRequest):
+    model: Optional[str] = Field(default=None, min_length=1)
 
 class JobResponse(BaseModel):
     id: str

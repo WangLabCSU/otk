@@ -12,6 +12,7 @@ import pandas as pd
 
 from .annotation.gene_annotation import annotate_genes, merge_sample_and_region_features
 from .readers.generic_reader import read_delimited_file
+from .readers.sample_features import calculate_sample_features
 from .readers.ascat_reader import (
     SEGMENTS_SUFFIX as ASCAT_SEGMENTS_SUFFIX,
     extract_features_from_ascat,
@@ -132,7 +133,9 @@ def run_preprocessing_workflow(
     else:
         raise RuntimeError(f"Unsupported routed input type: {input_type}")
 
-    # Gene annotation and sample-feature merging can be enabled after feature-table testing.
+    feature_tables.sample_features = calculate_sample_features(
+        feature_tables.region_features, feature_tables.sample_features, gene_build
+    )
     return annotate_genes(
         feature_tables,
         gene_build=gene_build,

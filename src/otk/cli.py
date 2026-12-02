@@ -286,7 +286,7 @@ def train(model: Optional[str], train_all: bool, parallel: bool,
               help='GPU device ID (default: -1 for CPU)')
 @click.option('--threshold', '-t', type=float, default=None,
               help='Prediction threshold (default: use model optimal threshold)')
-@click.option('--gene-build', type=click.Choice(['hg19', 'hg38', 'mm10']), default='hg38',
+@click.option('--gene-build', type=click.Choice(['hg19', 'hg38']), default='hg38',
                             show_default=True, help='Reference genome for gene annotation')
 @click.option('--extra-info', type=click.Path(exists=True, dir_okay=False, path_type=Path),
                             default=None, help='Optional CSV with sample metadata')

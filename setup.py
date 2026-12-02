@@ -9,6 +9,7 @@ setup(
     package_dir={"": "src", "otk_api": "otk_api"},
     package_data={
         "otk_preprocess.annotation": ["*.csv"],
+        "otk_preprocess.readers": ["reference_data/*.csv", "reference_data/*.md", "reference_data/*.txt"],
         "otk.data": ["*.csv", "*.csv.gz", "*.json"],
         "otk_api": [
             "README.md",

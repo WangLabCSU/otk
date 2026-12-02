@@ -1,7 +1,7 @@
 # otk: ecDNA Analysis Toolkit
 
 [![PyPI version](https://badge.fury.io/py/otk-ecdna.svg)](https://pypi.org/project/otk-ecdna/)
-[![License](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
+[![License](https://img.shields.io/badge/License-Academic%20Non--Commercial-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.9+-green.svg)](https://www.python.org/)
 
 **otk** (ecDNA Analysis Toolkit) is a machine learning toolkit for predicting extrachromosomal DNA (ecDNA) cargo genes. It classifies genes at the gene level (ecDNA cargo vs. non-ecDNA) and identifies focal amplification types at the sample level (nofocal, noncircular, circular/ecDNA).
@@ -182,7 +182,7 @@ otk predict \
 ```
 
 `--extra-info` is optional. `--gene-build` selects reference coordinates
-(`hg19`, `hg38`, or `mm10`) and defaults to `hg38`; it must match the genome
+(`hg19` or `hg38`) and defaults to `hg38`; it must match the genome
 assembly used by the upstream analysis. `--overlap` is the minimum
 fraction of a gene covered by a segment, from 0 to 1; the default of 1.0
 requires full gene coverage.
@@ -468,7 +468,7 @@ in cancer. Nature Communications.
 
 ## License
 
-MIT License. See [LICENSE](LICENSE) file for details.
+Academic Non-Commercial Software License. See [LICENSE](LICENSE) for details.
 
 ## Contact
 

@@ -16,11 +16,6 @@ def read_delimited_file(file_path: Union[str, Path]) -> pd.DataFrame:
 	reserved for ASCAT, Sequenza, and FACETS result collections.
 	"""
 	path = Path(file_path)
-
-	"""
-	if not path.is_file():
-		raise FileNotFoundError(f"CSV/TSV input must be an existing file: {path}")
-	"""
 	
 	separator = DELIMITED_SUFFIXES.get(path.suffix.lower())
 	if separator is None:

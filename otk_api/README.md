@@ -114,7 +114,60 @@ otk api
 
 - Returns CSV file directly for immediate use in pipelines
 
-### 4. Get Task Status
+### 4. ASCN Directory Preprocessing and Prediction
+
+Four separate JSON endpoints accept an ASCAT, FACETS, or Sequenza **results
+directory on the API server**; they do not upload files from the client or
+accept URLs. The server process must be able to read the directory and any
+metadata file throughout the job. See the project README for the required
+file naming and pairing. Use the existing prediction endpoints for gene-level
+CSV input.
+
+| Endpoint | Operation | Response |
+|---|---|---|
+| `POST /api/v1/preprocess-predict` | Preprocess and predict | Async job JSON |
+| `POST /api/v1/preprocess-predict-sync` | Preprocess and predict | Prediction CSV |
+| `POST /api/v1/preprocess` | Preprocess only | Async job JSON |
+| `POST /api/v1/preprocess-sync` | Preprocess only | Preprocessed CSV |
+
+JSON fields:
+
+- `input_path` (required): ASCN result directory path on the server.
+- `gene_build` (optional): `hg19` or `hg38`; default `hg38`.
+- `extra_info` (optional): metadata CSV path on the server.
+- `overlap` (optional): minimum gene overlap from 0 to 1; default `1.0`.
+- `model` (optional, prediction endpoints only): available model name; if
+  omitted, the API's model selection is used.
+
+Example, using a local service started with `otk api --base-path ""`:
+
+```bash
+curl --fail-with-body http://127.0.0.1:8000/api/v1/preprocess-predict \
+  -H 'Content-Type: application/json' \
+  -d '{"input_path":"/data/ascat_results","model":"xgb_new","gene_build":"hg19","extra_info":"/data/samples.csv","overlap":1.0}'
+```
+
+Save the returned `id`, then use the existing `GET /api/v1/jobs/{job_id}`
+and `GET /api/v1/jobs/{job_id}/download` endpoints to check status and
+download the result. Preprocessing errors are reported as failed jobs.
+To return a CSV directly, call the corresponding `-sync` endpoint:
+
+```bash
+curl --fail-with-body http://127.0.0.1:8000/api/v1/preprocess-sync \
+  -H 'Content-Type: application/json' \
+  -d '{"input_path":"/data/ascat_results","gene_build":"hg19"}' \
+  -o preprocessed.csv
+```
+
+Synchronous responses also include an `X-Job-ID` header for the existing
+status and download endpoints. Job cleanup removes generated results, not
+the input directory or metadata file.
+
+**Security:** these endpoints read server-local paths and the existing API
+does not provide authentication. Restrict access to trusted users and avoid
+exposing the service directly to an untrusted network.
+
+### 5. Get Task Status
 
 **Endpoint**: `GET /api/v1/jobs/{job_id}`
 
@@ -128,7 +181,7 @@ otk api
 }
 ```
 
-### 5. Download Results
+### 6. Download Results
 
 **Endpoint**: `GET /api/v1/jobs/{job_id}/download`
 
@@ -136,7 +189,7 @@ otk api
 
 - Returns CSV file with prediction results
 
-### 6. Get Statistics
+### 7. Get Statistics
 
 **Endpoint**: `GET /api/v1/statistics`
 
@@ -360,7 +413,8 @@ For questions or issues:
 
 ## 📄 License
 
-This project is licensed under the MIT License - see the LICENSE file for details.
+This project uses the Academic Non-Commercial Software License; see
+the project [LICENSE](../LICENSE) for details.
 
 ## 🤝 Contributing
 
@@ -369,6 +423,6 @@ Contributions are welcome! Please feel free to submit a Pull Request.
 ---
 
 **Last Updated**: April 25, 2026
-**Version**: 1.0.2
+**Version**: 1.1.0
 **PyPI**: https://pypi.org/project/otk-ecdna/
 **Maintainers**: Wang Lab @ CSU

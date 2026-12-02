@@ -14,6 +14,7 @@ import uuid
 from datetime import datetime
 import threading
 import queue
+import time
 from typing import Optional
 
 from . import models, schemas
@@ -83,6 +84,9 @@ def worker_thread():
             try:
                 job = db.query(Job).filter(Job.id == job_id).first()
                 if not job:
+                    continue
+                if isinstance(task, dict) and task.get("kind") == "ascn":
+                    _run_ascn_job(job, task, db, update_statistics=True)
                     continue
                 
                 job.status = "processing"
@@ -585,6 +589,154 @@ async def predict_sync(
         db.commit()
         raise HTTPException(status_code=500, detail=f"Prediction failed: {str(e)}")
 
+
+def _validate_ascn_request(request: schemas.PreprocessRequest, model: Optional[str]):
+    from otk_preprocess.workflow import discover_result_files
+
+    input_path = Path(request.input_path).expanduser().resolve()
+    if not input_path.is_dir():
+        raise HTTPException(status_code=400, detail="input_path must be a directory on the API server")
+    if request.extra_info is not None:
+        extra_info = Path(request.extra_info).expanduser().resolve()
+        if not extra_info.is_file():
+            raise HTTPException(status_code=400, detail="extra_info must be a CSV file on the API server")
+    else:
+        extra_info = None
+    try:
+        discover_result_files(input_path)
+    except (ValueError, OSError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if model is not None and model not in resource_manager.get_available_models():
+        available = list(resource_manager.get_available_models())
+        raise HTTPException(status_code=400, detail=f"Invalid model '{model}'. Available: {available}")
+    return {
+        "kind": "ascn",
+        "input_path": str(input_path),
+        "extra_info": str(extra_info) if extra_info is not None else None,
+        "gene_build": request.gene_build,
+        "overlap": request.overlap,
+        "preferred_model": model,
+    }
+
+
+def _run_ascn_job(job: Job, task: dict, db: Session, update_statistics: bool = False):
+    from otk_preprocess.workflow import run_preprocessing_workflow
+
+    start = time.monotonic()
+    device_type = "cpu"
+    gpu_id = None
+    job.status = "processing"
+    job.updated_at = datetime.utcnow()
+    db.commit()
+    try:
+        output_dir = RESULTS_DIR / job.id
+        output_dir.mkdir(exist_ok=True)
+        data = run_preprocessing_workflow(
+            task["input_path"], task["gene_build"], task["extra_info"], task["overlap"]
+        )
+        if task["predict"]:
+            if data.empty:
+                raise ValueError("Preprocessing produced no gene-level records for prediction")
+            model_name = task["preferred_model"]
+            if model_name is None:
+                model_name, model_path = resource_manager.get_best_model()
+            else:
+                model_path = resource_manager.get_available_models().get(model_name)
+                if model_path is None:
+                    raise ValueError(f"Model '{model_name}' is no longer available")
+            device_type, gpu_id = resource_manager.select_device()
+            job.model_used = model_name
+            job.device_used = f"{device_type}:{gpu_id}" if gpu_id is not None else device_type
+            from otk.predict.predictor import Predictor
+
+            predictor = Predictor(str(model_path), gpu=gpu_id if gpu_id is not None else -1)
+            output_path = output_dir / "predictions.csv"
+            data = predictor.run(data, output_path)
+        else:
+            output_path = output_dir / "preprocessed.csv"
+            data.to_csv(output_path, index=False)
+
+        elapsed = time.monotonic() - start
+        job.status = "completed"
+        job.completed_at = datetime.utcnow()
+        job.updated_at = job.completed_at
+        job.results_file_path = str(output_path)
+        job.total_rows = len(data)
+        job.total_samples = int(data["sample"].nunique()) if "sample" in data else 0
+        job.total_genes = int(data["gene_id"].nunique()) if "gene_id" in data else 0
+        job.processing_time = elapsed
+        db.commit()
+        if update_statistics:
+            _update_statistics(db, True, {
+                "total_rows": job.total_rows,
+                "total_samples": job.total_samples,
+                "processing_time": elapsed,
+            }, device_type)
+        return output_path
+    except Exception as exc:
+        db.rollback()
+        job.status = "failed"
+        job.error_message = str(exc)
+        job.updated_at = datetime.utcnow()
+        db.commit()
+        if update_statistics:
+            _update_statistics(db, False, {}, device_type)
+        raise
+    finally:
+        if task["predict"]:
+            resource_manager.release_resource(job.id, device_type, gpu_id)
+
+
+def _submit_ascn_job(request: schemas.PreprocessRequest, model: Optional[str], predict: bool,
+                     synchronous: bool, db: Session):
+    task = _validate_ascn_request(request, model)
+    task["predict"] = predict
+    job = Job(
+        id=str(uuid.uuid4()),
+        status="pending",
+        original_filename=Path(task["input_path"]).name or task["input_path"],
+        uploaded_file_path=None,
+    )
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+    task["job_id"] = job.id
+    if not synchronous:
+        active_jobs[job.id] = True
+        task_queue.put(task)
+        return job
+    try:
+        output_path = _run_ascn_job(job, task, db)
+    except (ValueError, TypeError, OSError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc), headers={"X-Job-ID": job.id}) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"ASCN job failed: {exc}",
+                            headers={"X-Job-ID": job.id}) from exc
+    prefix = "predictions" if predict else "preprocessed"
+    return FileResponse(output_path, filename=f"{prefix}_{job.id}.csv", media_type="text/csv",
+                        headers={"X-Job-ID": job.id})
+
+
+@app.post("/api/v1/preprocess-predict", response_model=schemas.JobResponse)
+def preprocess_predict(request: schemas.PreprocessPredictRequest, db: Session = Depends(get_db)):
+    return _submit_ascn_job(request, request.model, True, False, db)
+
+
+@app.post("/api/v1/preprocess-predict-sync")
+def preprocess_predict_sync(request: schemas.PreprocessPredictRequest, db: Session = Depends(get_db)):
+    return _submit_ascn_job(request, request.model, True, True, db)
+
+
+@app.post("/api/v1/preprocess", response_model=schemas.JobResponse)
+def preprocess(request: schemas.PreprocessRequest, db: Session = Depends(get_db)):
+    return _submit_ascn_job(request, None, False, False, db)
+
+
+@app.post("/api/v1/preprocess-sync")
+def preprocess_sync(request: schemas.PreprocessRequest, db: Session = Depends(get_db)):
+    return _submit_ascn_job(request, None, False, True, db)
+
+
 @app.get("/api/v1/jobs/recent")
 async def get_recent_jobs(limit: int = 50, db: Session = Depends(get_db)):
     """Get recent jobs for the task list page"""
@@ -642,7 +794,7 @@ async def download_results(job_id: str, db: Session = Depends(get_db)):
     
     return FileResponse(
         job.results_file_path,
-        filename=f"predictions_{job_id}.csv",
+        filename=f"{Path(job.results_file_path).stem}_{job_id}.csv",
         media_type="text/csv"
     )
 

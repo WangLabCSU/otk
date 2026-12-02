@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 
 
-GENOME_BUILDS = ("hg19", "hg38", "mm10")
+GENOME_BUILDS = ("hg19", "hg38")
 FREQUENCY_COLUMNS = ("freq_Linear", "freq_BFB", "freq_Circular", "freq_HR")
 REGION_COLUMNS = ("sample", "chromosome", "start", "end", "segVal", "minor_cn")
 
@@ -46,8 +46,7 @@ def _load_reference_tables(gene_build: str) -> Tuple[pd.DataFrame, pd.DataFrame]
 		raise ValueError(f"Unsupported gene_build '{gene_build}'. Expected one of: {supported}")
 
 	gene_path = ANNOTATION_DATA_DIR / f"{gene_build}_target_genes.csv"
-	frequency_name = "amplicon_freq_mm10.csv" if gene_build == "mm10" else "amplicon_freq.csv"
-	frequency_path = ANNOTATION_DATA_DIR / frequency_name
+	frequency_path = ANNOTATION_DATA_DIR / "amplicon_freq.csv"
 
 	if not gene_path.is_file():
 		raise FileNotFoundError(f"Gene-coordinate reference file not found: {gene_path}")
@@ -145,10 +144,28 @@ def _collapse_regions_to_genes(
 					}
 				)
 
-	return pd.DataFrame(
+	result = pd.DataFrame(
 		records,
 		columns=["sample", "gene_id", "segVal", "minor_cn", "intersect_ratio"],
 	)
+	duplicates = result.duplicated(["sample", "gene_id"], keep=False)
+	if duplicates.any():
+		duplicate_groups = result.loc[duplicates, ["sample", "gene_id"]].drop_duplicates()
+		warnings.warn(
+			f"Found {len(duplicate_groups)} sample/gene pairs with multiple segment matches; "
+			"keeping the highest intersect_ratio, then the highest segVal. "
+			"If both are equal, the first match is kept.",
+			stacklevel=2,
+		)
+		result = (
+			result.assign(_match_order=np.arange(len(result)))
+			.sort_values(["intersect_ratio", "segVal", "_match_order"], ascending=[False, False, True])
+			.drop_duplicates(["sample", "gene_id"], keep="first")
+			.sort_index()
+			.drop(columns="_match_order")
+			.reset_index(drop=True)
+		)
+	return result
 
 
 def _prepare_extra_info(extra_info: Optional[Union[pd.DataFrame, str, Path]]) -> Optional[pd.DataFrame]:
@@ -245,7 +262,7 @@ def annotate_genes(
 	"""Annotate copy-number regions and assemble a gene-level OTK input table.
 
 	``feature_tables`` contains ``region_features`` and ``sample_features`` from
-	a reader. ``gene_build`` selects hg19, hg38, or mm10 reference coordinates.
+	a reader. ``gene_build`` selects hg19 or hg38 reference coordinates.
 	Optional ``extra_info`` may provide sample, age, gender, and/or type columns.
 	"""
 	region_features, sample_features = _feature_tables_parts(feature_tables)
@@ -263,4 +280,13 @@ def annotate_genes(
 	)
 	annotated.loc[:, FREQUENCY_COLUMNS] = annotated.loc[:, FREQUENCY_COLUMNS].fillna(0)
 
-	return merge_sample_and_region_features(annotated, sample_features, extra_info)
+	result = merge_sample_and_region_features(annotated, sample_features, extra_info)
+	ordered_columns = [
+		"sample", "gene_id", "segVal", "minor_cn", "intersect_ratio", "purity", "ploidy",
+		"AScore", "pLOH", "cna_burden", *(f"CN{index}" for index in range(1, 20)),
+		"type", *(column for column in result.columns if column.startswith("type_")),
+		*FREQUENCY_COLUMNS,
+	]
+	ordered_columns = [column for column in ordered_columns if column in result.columns]
+	remaining_columns = [column for column in result.columns if column not in ordered_columns]
+	return result.loc[:, ordered_columns + remaining_columns]

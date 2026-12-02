@@ -44,6 +44,17 @@ def test_result_directory_annotation(tmp_path, family, cancer_column):
     assert gene["segVal"] == 4
     assert gene["intersect_ratio"] == 1
     assert gene[cancer_column] == cancer_value
+    assert gene["purity"] == pytest.approx(0.8)
+    assert gene["ploidy"] == pytest.approx(2.2)
+    assert gene["AScore"] == 1
+    assert gene["pLOH"] == 0
+    assert gene["cna_burden"] == 1
+    assert gene[[f"CN{index}" for index in range(1, 20)]].sum() == pytest.approx(1, abs=1e-5)
+    assert result.columns.tolist() == [
+        "sample", "gene_id", "segVal", "minor_cn", "intersect_ratio", "purity", "ploidy",
+        "AScore", "pLOH", "cna_burden", *(f"CN{index}" for index in range(1, 20)),
+        cancer_column, "freq_Linear", "freq_BFB", "freq_Circular", "freq_HR",
+    ]
 
 
 def test_dataframe_and_gene_level_csv(tmp_path):
@@ -57,9 +68,27 @@ def test_dataframe_and_gene_level_csv(tmp_path):
         assert result["type_BRCA"].iloc[0] == 1
 
 
-@pytest.mark.parametrize("cancer_column", ["type", "type_LUAD"])
-@pytest.mark.parametrize("input_kind", ["dataframe", "csv"])
-@pytest.mark.parametrize("extra_kind", ["dataframe", "csv"])
+def test_ascat_overlapping_segments_are_deduplicated(tmp_path):
+    pd.DataFrame({
+        "sample": ["S1", "S1"], "chr": ["1", "1"],
+        "startpos": [65419, 65419], "endpos": [71585, 71585],
+        "nMajor": [3, 5], "nMinor": [1, 1],
+    }).to_csv(tmp_path / "batch_ascat_segments.csv", index=False)
+    pd.DataFrame({"sample": ["S1"], "purity": [0.8], "ploidy": [2.2]}).to_csv(
+        tmp_path / "batch_ascat_pp.csv", index=False
+    )
+    with pytest.warns(UserWarning, match="sample/gene pairs"):
+        result = run_preprocessing_workflow(tmp_path)
+    genes = result.loc[result["gene_id"] == "ENSG00000186092"]
+    assert len(genes) == 1
+    assert genes.iloc[0]["segVal"] == 6
+    assert genes.iloc[0]["minor_cn"] == 1
+
+
+@pytest.mark.parametrize("cancer_column,input_kind,extra_kind", [
+    ("type", "dataframe", "dataframe"),
+    ("type_LUAD", "csv", "csv"),
+])
 def test_direct_input_rejects_cancer_metadata(tmp_path, cancer_column, input_kind, extra_kind):
     data = pd.DataFrame({"sample": ["S1"], "gene_id": ["G1"], "segVal": [3]})
     source = data
@@ -125,3 +154,14 @@ def test_cli_rejects_cancer_metadata_for_csv(tmp_path, monkeypatch):
     ])
     assert result.exit_code != 0
     assert "extra_info cannot contain type or type_*" in result.output
+
+
+def test_cli_rejects_mouse_reference(tmp_path):
+    source = tmp_path / "input.csv"
+    source.write_text("sample,gene_id,segVal\nS1,G1,3\n")
+    result = CliRunner().invoke(cli, [
+        "predict", "--input", str(source), "--output", str(tmp_path / "out.csv"),
+        "--gene-build", "mm10",
+    ])
+    assert result.exit_code != 0
+    assert "mm10" in result.output

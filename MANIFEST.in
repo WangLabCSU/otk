@@ -5,6 +5,7 @@ include src/otk/data/*.csv.gz
 include src/otk/data/*.csv
 include src/otk/data/*.json
 recursive-include src/otk_preprocess *.py *.csv
+recursive-include src/otk_preprocess/readers/reference_data *.md *.txt
 
 # Include otk_api package
 include otk_api/**/*.py
