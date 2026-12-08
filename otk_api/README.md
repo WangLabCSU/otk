@@ -71,7 +71,7 @@ otk api
 ```json
 {
   "status": "healthy",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "gpu_available": false,
   "gpu_count": 0,
   "cpu_count": 192,

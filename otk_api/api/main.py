@@ -40,7 +40,7 @@ def get_url(path: str) -> str:
 app = FastAPI(
     title="OTK Prediction API",
     description="High-performance Scientific Computing API - ecDNA Prediction Service",
-    version="1.0.0",
+    version="1.1.0",
     root_path=BASE_PATH if BASE_PATH else None,
 )
 
@@ -865,7 +865,7 @@ async def health_check():
     
     return {
         "status": "healthy",
-        "version": "1.0.0",
+        "version": "1.1.0",
         "gpu_available": system_stats["gpu"]["available"],
         "gpu_count": system_stats["gpu"]["count"],
         "cpu_count": system_stats["cpu"]["count"],

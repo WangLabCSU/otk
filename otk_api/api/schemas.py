@@ -71,7 +71,7 @@ class StatisticsResponse(BaseModel):
 
 class HealthResponse(BaseModel):
     status: str
-    version: str = "1.0.0"
+    version: str = "1.1.0"
     gpu_available: bool
     gpu_count: int
     cpu_count: int

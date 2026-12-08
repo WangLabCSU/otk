@@ -54,6 +54,14 @@ def wait_for_job(client, job_id):
     pytest.fail(f"Job {job_id} did not finish")
 
 
+def test_api_version_in_health_and_openapi(api):
+    client, _ = api
+    health = client.get("/api/v1/health")
+    assert health.status_code == 200
+    assert health.json()["version"] == "1.1.0"
+    assert client.get("/openapi.json").json()["info"]["version"] == "1.1.0"
+
+
 @pytest.mark.parametrize("predict", [False, True])
 @pytest.mark.parametrize("synchronous", [False, True])
 def test_ascn_endpoints_and_job_download(api, ascn, monkeypatch, predict, synchronous):

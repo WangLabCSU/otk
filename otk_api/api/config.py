@@ -48,7 +48,7 @@ API_PORT = get_config_value("api.port", 8000, "API_PORT")
 API_DEBUG = get_config_value("api.debug", False, "API_DEBUG")
 API_TITLE = get_config_value("api.title", "OTK Prediction API")
 API_DESCRIPTION = get_config_value("api.description", "High-performance Scientific Computing API")
-API_VERSION = get_config_value("api.version", "1.0.0")
+API_VERSION = get_config_value("api.version", "1.1.0")
 
 # Upload Settings
 MAX_FILE_SIZE = get_config_value("upload.max_file_size", 100 * 1024 * 1024)
