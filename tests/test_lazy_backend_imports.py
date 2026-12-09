@@ -101,3 +101,48 @@ def test_xgb_predict_cli_runs_without_torch(tmp_path):
     assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
     assert "torch False" in result.stdout
     assert output.exists()
+
+
+def test_transformer_predict_cli_runs_without_loading_xgboost(tmp_path):
+    """Run the real Transformer model without loading the XGBoost backend."""
+    import importlib.util
+    import pytest
+
+    if importlib.util.find_spec("torch") is None:
+        if os.environ.get("OTK_REQUIRE_TORCH") == "1":
+            pytest.fail("CI requires torch to run the real Transformer inference test")
+        pytest.skip("Transformer inference requires torch")
+
+    repo_root = Path(__file__).resolve().parent.parent
+    sample = repo_root / "otk_api" / "sample_data" / "sample.csv"
+    model_path = repo_root / "otk_api" / "models" / "transformer" / "best_model.pkl"
+    if not sample.exists() or not model_path.exists():
+        pytest.skip("Transformer fixture or model is not available")
+
+    output = tmp_path / "transformer-predictions.csv"
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(SRC),
+        "OTK_MODELS_DIR": str(repo_root / "otk_api" / "models"),
+    }
+    probe = tmp_path / "transformer_probe.py"
+    probe.write_text(
+        "import sys\n"
+        "sys.argv = ['otk', 'predict', '--input', %r, '--output', %r, '--model', 'transformer']\n"
+        "import otk.cli\n"
+        "try:\n"
+        "    otk.cli.cli()\n"
+        "except SystemExit as exc:\n"
+        "    if exc.code not in (None, 0):\n"
+        "        raise\n"
+        "print('torch', 'torch' in sys.modules)\n"
+        "print('xgboost', 'xgboost' in sys.modules)\n"
+        % (str(sample), str(output))
+    )
+    result = subprocess.run(
+        [sys.executable, str(probe)], capture_output=True, text=True, env=env, timeout=300
+    )
+    assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
+    assert "torch True" in result.stdout
+    assert "xgboost False" in result.stdout
+    assert output.exists()

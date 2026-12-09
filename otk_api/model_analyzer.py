@@ -12,7 +12,6 @@ Model Analyzer - 自动分析 otk_api/models 下的模型架构和性能
 
 import yaml
 import sys
-import torch
 import numpy as np
 import pandas as pd
 from pathlib import Path
@@ -152,6 +151,8 @@ class ModelInfo:
     sample_val_metrics: SampleLevelMetrics = field(default_factory=SampleLevelMetrics)
     sample_test_metrics: SampleLevelMetrics = field(default_factory=SampleLevelMetrics)
     is_trained: bool = False
+    test_metrics_valid: bool = True
+    evaluation_warning: str = ""
 
 
 class ModelAnalyzer:
@@ -362,7 +363,7 @@ class ModelAnalyzer:
             Recall=metrics_dict.get('Recall', sensitivity),
             Specificity=specificity,
             Youdens_J=youdens_j,
-            optimal_threshold=metrics_dict.get('optimal_threshold', 0.5),
+            optimal_threshold=metrics_dict.get('threshold', metrics_dict.get('optimal_threshold', 0.5)),
             TP=tp,
             TN=tn,
             FP=fp,
@@ -395,6 +396,8 @@ class ModelAnalyzer:
     def parse_training_summary(self, summary: Dict) -> Dict[str, Any]:
         """解析训练摘要 - 支持新旧格式"""
         result = {}
+        result['test_metrics_valid'] = summary.get('test_metrics_valid', True)
+        result['evaluation_warning'] = summary.get('evaluation_warning', '')
         
         # New format: gene_level and sample_level
         gene_level = summary.get('gene_level', {})
@@ -548,7 +551,9 @@ class ModelAnalyzer:
             
             predictor = Predictor(str(model_path), gpu=0)
             
-            optimal_threshold = predictor.optimal_threshold if predictor.optimal_threshold else 0.5
+            optimal_threshold = predictor.optimal_threshold
+            if optimal_threshold is None:
+                optimal_threshold = 0.5
             
             def evaluate_split(split_name: str) -> SampleLevelMetrics:
                 split_samples = self.sample_splits[split_name]
@@ -563,7 +568,9 @@ class ModelAnalyzer:
                 samples = split_df['sample'].values
                 
                 # 使用 predict_proba 获取概率，传入 feature_names
-                probs = predictor.predict_proba(X, feature_names=feature_cols).flatten()
+                probs = np.asarray(
+                    predictor.predict_proba(X, feature_names=feature_cols), dtype=np.float64
+                ).flatten()
                 
                 if np.any(np.isnan(probs)):
                     print(f"  Warning: NaN values in predictions, replacing with 0.5")
@@ -741,7 +748,7 @@ class ModelAnalyzer:
         model_type = config_info['model_type']
         arch_info = self._infer_architecture_info(model_type, config_info)
         
-        is_trained = summary_info['test_metrics'].auPRC > 0
+        is_trained = summary_info['val_metrics'].auPRC > 0
         
         model_info = ModelInfo(
             name=model_name,
@@ -758,6 +765,8 @@ class ModelAnalyzer:
             best_epoch=summary_info['best_epoch'],
             max_depth=config_info.get('max_depth', 0),
             early_stopped=summary_info['early_stopped'],
+            test_metrics_valid=summary_info['test_metrics_valid'],
+            evaluation_warning=summary_info['evaluation_warning'],
             training_time=summary_info['training_time'],
             config_path=str(config_path),
             model_path=str(model_path) if model_path.exists() else "",
@@ -829,6 +838,13 @@ class ModelAnalyzer:
         lines.append("a large-scale dataset with severe class imbalance and evaluated using multiple")
         lines.append("performance metrics including auPRC, AUC, Precision, Recall, and F1-score.")
         lines.append("")
+
+        invalid_models = [model for model in trained_models if not model.test_metrics_valid]
+        if invalid_models:
+            lines.append("> **Evaluation integrity warning:** the following models have contaminated")
+            lines.append("> held-out test metrics and are excluded from model recommendations:")
+            lines.append("> " + ", ".join(model.name for model in invalid_models) + ".")
+            lines.append("")
         
         lines.append("## Dataset Description")
         lines.append("")
@@ -863,8 +879,9 @@ class ModelAnalyzer:
         lines.append("")
         
         # Separate neural networks and XGBoost models
-        nn_models = [m for m in trained_models if m.model_type not in ['XGBNew', 'XGB11', 'XGBoost']]
-        xgb_models = [m for m in trained_models if m.model_type in ['XGBNew', 'XGB11', 'XGBoost']]
+        xgb_types = ['XGBNew', 'XGB11', 'XGBoost', 'xgb_tuned']
+        nn_models = [m for m in trained_models if m.model_type not in xgb_types]
+        xgb_models = [m for m in trained_models if m.model_type in xgb_types]
         
         if nn_models:
             lines.append("#### Neural Network Models")
@@ -949,7 +966,8 @@ class ModelAnalyzer:
         lines.append("|-------|-------|-----|-----------|--------|-------------|----------|")
         for m in sorted(trained_models, key=lambda x: x.test_metrics.auPRC, reverse=True):
             tm = m.test_metrics
-            lines.append(f"| {m.name} | **{tm.auPRC:.4f}** | {tm.AUC:.4f} | {tm.Precision:.4f} | {tm.Recall:.4f} | {tm.Specificity:.4f} | {tm.F1:.4f} |")
+            status = "" if m.test_metrics_valid else " (invalid)"
+            lines.append(f"| {m.name}{status} | **{tm.auPRC:.4f}** | {tm.AUC:.4f} | {tm.Precision:.4f} | {tm.Recall:.4f} | {tm.Specificity:.4f} | {tm.F1:.4f} |")
         lines.append("")
         
         lines.append("### Complete Performance Comparison")
@@ -980,7 +998,8 @@ class ModelAnalyzer:
         lines.append("|-------|-------|-----|-----------|--------|-------------|----------|")
         for m in trained_models:
             tm = m.test_metrics
-            lines.append(f"| {m.name} | {tm.auPRC:.4f} | {tm.AUC:.4f} | {tm.Precision:.4f} | {tm.Recall:.4f} | {tm.Specificity:.4f} | {tm.F1:.4f} |")
+            status = "" if m.test_metrics_valid else " (invalid)"
+            lines.append(f"| {m.name}{status} | {tm.auPRC:.4f} | {tm.AUC:.4f} | {tm.Precision:.4f} | {tm.Recall:.4f} | {tm.Specificity:.4f} | {tm.F1:.4f} |")
         lines.append("")
         
         sample_evaluated = any(m.sample_test_metrics.auPRC > 0 for m in trained_models)
@@ -998,7 +1017,8 @@ class ModelAnalyzer:
             for m in sorted(trained_models, key=lambda x: x.sample_test_metrics.auPRC, reverse=True):
                 sm = m.sample_test_metrics
                 if sm.auPRC > 0:
-                    lines.append(f"| {m.name} | **{sm.auPRC:.4f}** | {sm.AUC:.4f} | {sm.Accuracy:.4f} | {sm.Precision:.4f} | {sm.Recall:.4f} | {sm.Specificity:.4f} | {sm.Youdens_J:.4f} | {sm.F1:.4f} | {sm.total_samples} |")
+                    status = "" if m.test_metrics_valid else " (invalid)"
+                    lines.append(f"| {m.name}{status} | **{sm.auPRC:.4f}** | {sm.AUC:.4f} | {sm.Accuracy:.4f} | {sm.Precision:.4f} | {sm.Recall:.4f} | {sm.Specificity:.4f} | {sm.Youdens_J:.4f} | {sm.F1:.4f} | {sm.total_samples} |")
             lines.append("")
 
             lines.append("### Validation Set Sample-Level Performance")
@@ -1035,12 +1055,13 @@ class ModelAnalyzer:
         lines.append("")
         
         if trained_models:
-            best_auprc = max(trained_models, key=lambda m: m.test_metrics.auPRC)
-            best_auc = max(trained_models, key=lambda m: m.test_metrics.AUC)
-            best_f1 = max(trained_models, key=lambda m: m.test_metrics.F1)
-            best_precision = max(trained_models, key=lambda m: m.test_metrics.Precision)
-            best_recall = max(trained_models, key=lambda m: m.test_metrics.Recall)
-            best_generalization = min(trained_models, key=lambda m: m.overfitting.train_val_auPRC_gap)
+            valid_models = [model for model in trained_models if model.test_metrics_valid]
+            best_auprc = max(valid_models, key=lambda m: m.test_metrics.auPRC)
+            best_auc = max(valid_models, key=lambda m: m.test_metrics.AUC)
+            best_f1 = max(valid_models, key=lambda m: m.test_metrics.F1)
+            best_precision = max(valid_models, key=lambda m: m.test_metrics.Precision)
+            best_recall = max(valid_models, key=lambda m: m.test_metrics.Recall)
+            best_generalization = min(valid_models, key=lambda m: m.overfitting.train_val_auPRC_gap)
             
             lines.append("| Metric | Best Model | Value |")
             lines.append("|--------|------------|-------|")
@@ -1052,7 +1073,7 @@ class ModelAnalyzer:
             lines.append(f"| **Best Generalization** | {best_generalization.name} | Gap: {best_generalization.overfitting.train_val_auPRC_gap:.4f} |")
             
             if sample_evaluated:
-                best_sample = max(trained_models, key=lambda m: m.sample_test_metrics.auPRC)
+                best_sample = max(valid_models, key=lambda m: m.sample_test_metrics.auPRC)
                 if best_sample.sample_test_metrics.auPRC > 0:
                     lines.append(f"| **Best Sample-Level auPRC** | {best_sample.name} | {best_sample.sample_test_metrics.auPRC:.4f} |")
         lines.append("")
@@ -1135,9 +1156,10 @@ class ModelAnalyzer:
         lines.append("## Conclusions")
         lines.append("")
         if trained_models:
-            best = max(trained_models, key=lambda m: m.test_metrics.auPRC)
-            best_f1 = max(trained_models, key=lambda m: m.test_metrics.F1)
-            best_gen = min(trained_models, key=lambda m: m.overfitting.train_val_auPRC_gap)
+            valid_models = [model for model in trained_models if model.test_metrics_valid]
+            best = max(valid_models, key=lambda m: m.test_metrics.auPRC)
+            best_f1 = max(valid_models, key=lambda m: m.test_metrics.F1)
+            best_gen = min(valid_models, key=lambda m: m.overfitting.train_val_auPRC_gap)
 
             lines.append(f"Among the {len(trained_models)} models evaluated, **{best.name}** achieved the highest")
             lines.append(f"gene-level test auPRC of **{best.test_metrics.auPRC:.4f}**, demonstrating superior performance")
@@ -1153,8 +1175,8 @@ class ModelAnalyzer:
 
             lines.append("### Model Architecture Insights")
             lines.append("")
-            nn_models = [m for m in trained_models if m.model_type not in ['XGBNew', 'XGB11', 'xgb_tuned']]
-            xgb_models = [m for m in trained_models if m.model_type in ['XGBNew', 'XGB11', 'xgb_tuned']]
+            nn_models = [m for m in valid_models if m.model_type not in xgb_types]
+            xgb_models = [m for m in valid_models if m.model_type in xgb_types]
 
             if xgb_models and nn_models:
                 best_xgb = max(xgb_models, key=lambda m: m.test_metrics.auPRC)
@@ -1164,15 +1186,18 @@ class ModelAnalyzer:
                 lines.append("  on gene-level prediction, likely due to better handling of tabular data and feature interactions.")
                 lines.append("")
 
-            lines.append("- **Sample-Level Detection**: All models achieved >98% sample-level auPRC, indicating")
-            lines.append("  excellent performance for the clinical task of identifying samples containing circular ecDNA.")
+            sample_models = [model for model in valid_models if model.sample_test_metrics.auPRC > 0]
+            if sample_models:
+                minimum_sample_auprc = min(model.sample_test_metrics.auPRC for model in sample_models)
+                lines.append(f"- **Sample-Level Detection**: Valid models range from {minimum_sample_auprc:.4f}")
+                lines.append("  to 1.0000 sample-level auPRC. External and clinical validation are still required.")
             lines.append("")
 
             lines.append("### Clinical Implications")
             lines.append("")
-            lines.append("The high sample-level performance (auPRC > 0.98) suggests these models are suitable")
-            lines.append("for clinical screening applications. The gene-level performance varies, allowing")
-            lines.append("users to select models based on their specific precision/recall requirements.")
+            lines.append("These internal test results do not establish clinical suitability. External validation,")
+            lines.append("calibration, and prospective evaluation are required before clinical use. Gene-level")
+            lines.append("performance varies, so model selection must consider the intended precision/recall trade-off.")
         lines.append("")
         
         lines.append("## Methods")
@@ -1598,6 +1623,8 @@ class ModelAnalyzer:
             gene_table.append({
                 'Model': m.name,
                 'Type': m.model_type,
+                'Test_Metrics_Valid': m.test_metrics_valid,
+                'Evaluation_Warning': m.evaluation_warning,
                 'Train_auPRC': m.train_metrics.auPRC,
                 'Train_AUC': m.train_metrics.AUC,
                 'Train_Precision': m.train_metrics.Precision,
@@ -1628,6 +1655,8 @@ class ModelAnalyzer:
             if m.sample_test_metrics.auPRC > 0:
                 sample_table.append({
                     'Model': m.name,
+                    'Test_Metrics_Valid': m.test_metrics_valid,
+                    'Evaluation_Warning': m.evaluation_warning,
                     'Train_auPRC': m.sample_train_metrics.auPRC,
                     'Train_AUC': m.sample_train_metrics.AUC,
                     'Train_Accuracy': m.sample_train_metrics.Accuracy,

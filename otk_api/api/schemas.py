@@ -1,9 +1,22 @@
-from pydantic import BaseModel
-from typing import Optional, Dict, Any, List
+from pydantic import BaseModel, Field
+from typing import Optional, Dict, Any, List, Literal
 from datetime import datetime
+
+from otk_api import __version__ as OTK_API_VERSION
 
 class JobCreate(BaseModel):
     pass
+
+class PreprocessRequest(BaseModel):
+    input_path: str = Field(..., min_length=1, description="ASCN result directory on the API server")
+    gene_build: Literal["hg19", "hg38"] = "hg38"
+    extra_info: Optional[str] = Field(default=None, min_length=1, description="Metadata CSV path on the API server")
+    overlap: float = Field(default=1.0, ge=0, le=1, allow_inf_nan=False)
+
+class PreprocessPredictRequest(PreprocessRequest):
+    model: Optional[str] = Field(default=None, min_length=1)
+    timeout: int = Field(default=300, ge=1, le=86400)
+    threshold: Optional[float] = Field(default=None, ge=0, le=1, allow_inf_nan=False)
 
 class JobResponse(BaseModel):
     id: str
@@ -62,7 +75,7 @@ class StatisticsResponse(BaseModel):
 
 class HealthResponse(BaseModel):
     status: str
-    version: str = "1.0.0"
+    version: str = OTK_API_VERSION
     gpu_available: bool
     gpu_count: int
     cpu_count: int

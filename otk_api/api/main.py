@@ -2,6 +2,8 @@ import os
 import sys
 from pathlib import Path
 
+from otk_api import __version__ as OTK_API_VERSION
+
 api_dir = Path(__file__).parent
 otk_src_path = api_dir.parent.parent.parent / "src"
 sys.path.insert(0, str(otk_src_path))
@@ -14,11 +16,12 @@ import uuid
 from datetime import datetime
 import threading
 import queue
+import time
 from typing import Optional
 
 from . import models, schemas
 from .models import init_db, get_db, Job, Statistics
-from .config import UPLOAD_DIR, RESULTS_DIR, MAX_FILE_SIZE, ALLOWED_EXTENSIONS
+from .config import UPLOAD_DIR, RESULTS_DIR, MAX_FILE_SIZE, ALLOWED_EXTENSIONS, ASCN_DATA_ROOT
 from .data_validator import DataValidator
 from .resource_manager import resource_manager
 from .predictor_wrapper import run_prediction_job
@@ -39,7 +42,7 @@ def get_url(path: str) -> str:
 app = FastAPI(
     title="OTK Prediction API",
     description="High-performance Scientific Computing API - ecDNA Prediction Service",
-    version="1.0.0",
+    version=OTK_API_VERSION,
     root_path=BASE_PATH if BASE_PATH else None,
 )
 
@@ -58,6 +61,31 @@ app.mount(static_mount_path, StaticFiles(directory=str(static_dir)), name="stati
 task_queue = queue.Queue()
 active_jobs = {}
 
+
+def _save_upload(file: UploadFile, job_id: str) -> Path:
+    """Store an upload under a server-generated name and enforce its size limit."""
+    filename = Path(file.filename or "input.csv").name
+    upload_path = UPLOAD_DIR / f"{job_id}_{filename}"
+    size = 0
+    try:
+        with upload_path.open("wb") as handle:
+            while True:
+                chunk = file.file.read(1024 * 1024)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > MAX_FILE_SIZE:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"File size exceeds limit {MAX_FILE_SIZE / 1024 / 1024}MB",
+                    )
+                handle.write(chunk)
+    except Exception:
+        upload_path.unlink(missing_ok=True)
+        raise
+    return upload_path
+
+
 def worker_thread():
     while True:
         try:
@@ -69,10 +97,12 @@ def worker_thread():
             if isinstance(task, tuple):
                 job_id, input_path, _ = task
                 preferred_model = None
+                threshold = None
             else:
                 job_id = task.get('job_id')
                 input_path = task.get('input_path')
                 preferred_model = task.get('preferred_model')
+                threshold = task.get('threshold')
                 
             if job_id is None:
                 continue
@@ -83,6 +113,9 @@ def worker_thread():
             try:
                 job = db.query(Job).filter(Job.id == job_id).first()
                 if not job:
+                    continue
+                if isinstance(task, dict) and task.get("kind") == "ascn":
+                    _run_ascn_job(job, task, db, update_statistics=True)
                     continue
                 
                 job.status = "processing"
@@ -112,6 +145,7 @@ def worker_thread():
                     model_path=str(model_path),
                     device_type=device_type,
                     gpu_id=gpu_id,
+                    threshold=threshold,
                 )
                 
                 if result["success"]:
@@ -421,10 +455,12 @@ async def root(lang: str = Query(default="en", description="Language code")):
     """
 
 @app.post("/api/v1/predict", response_model=schemas.JobResponse)
-async def create_prediction(
+def create_prediction(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     model: Optional[str] = Form(default=None, description="Model name to use (optional)"),
+    threshold: Optional[float] = Form(default=None, ge=0, le=1,
+                                      description="Probability threshold in [0, 1]"),
     db: Session = Depends(get_db)
 ):
     if not file.filename.endswith(tuple(ALLOWED_EXTENSIONS)):
@@ -435,15 +471,8 @@ async def create_prediction(
         available = list(resource_manager.get_available_models().keys())
         raise HTTPException(status_code=400, detail=f"Invalid model '{model}'. Available: {available}")
     
-    contents = await file.read()
-    if len(contents) > MAX_FILE_SIZE:
-        raise HTTPException(status_code=400, detail=f"File size exceeds limit {MAX_FILE_SIZE / 1024 / 1024}MB")
-    
     job_id = str(uuid.uuid4())
-    upload_path = UPLOAD_DIR / f"{job_id}_{file.filename}"
-    
-    with open(upload_path, "wb") as f:
-        f.write(contents)
+    upload_path = _save_upload(file, job_id)
     
     validator = DataValidator()
     validation_report = validator.validate(str(upload_path))
@@ -467,17 +496,21 @@ async def create_prediction(
         task_queue.put({
             'job_id': job_id,
             'input_path': str(upload_path),
-            'preferred_model': model
+            'preferred_model': model,
+            'threshold': threshold,
         })
     
     return job
 
 
 @app.post("/api/v1/predict-sync")
-async def predict_sync(
+def predict_sync(
     file: UploadFile = File(...),
     model: Optional[str] = Form(default=None, description="Model name to use (optional)"),
-    timeout: int = Form(default=300, description="Timeout in seconds (default: 300)"),
+    threshold: Optional[float] = Form(default=None, ge=0, le=1,
+                                      description="Probability threshold in [0, 1]"),
+    timeout: int = Form(default=300, ge=1, le=86400,
+                        description="Worker timeout in seconds (default: 300)"),
     db: Session = Depends(get_db)
 ):
     """
@@ -493,7 +526,6 @@ async def predict_sync(
              --output results.csv
     """
     from .predictor_wrapper import run_prediction_job
-    import asyncio
     import time
     
     if not file.filename.endswith(tuple(ALLOWED_EXTENSIONS)):
@@ -505,15 +537,8 @@ async def predict_sync(
         available = list(available_models.keys())
         raise HTTPException(status_code=400, detail=f"Invalid model '{model}'. Available: {available}")
     
-    contents = await file.read()
-    if len(contents) > MAX_FILE_SIZE:
-        raise HTTPException(status_code=400, detail=f"File size exceeds limit {MAX_FILE_SIZE / 1024 / 1024}MB")
-    
     job_id = str(uuid.uuid4())
-    upload_path = UPLOAD_DIR / f"{job_id}_{file.filename}"
-    
-    with open(upload_path, "wb") as f:
-        f.write(contents)
+    upload_path = _save_upload(file, job_id)
     
     # Validate data
     validator = DataValidator()
@@ -536,11 +561,10 @@ async def predict_sync(
     try:
         # Select model
         if model:
+            model_name = model
             model_path = available_models[model]
         else:
-            # Use default or first available
-            default_model = resource_manager.get_selected_model() or list(available_models.keys())[0]
-            model_path = available_models[default_model]
+            model_name, model_path = resource_manager.get_best_model()
         
         # Select device
         device_type, gpu_id = resource_manager.select_device(model_path)
@@ -557,7 +581,9 @@ async def predict_sync(
             output_dir=str(output_dir),
             model_path=str(model_path),
             device_type=device_type,
-            gpu_id=gpu_id
+            gpu_id=gpu_id,
+            timeout=timeout,
+            threshold=threshold,
         )
         processing_time = time.time() - start_time
         
@@ -565,7 +591,17 @@ async def predict_sync(
             job.status = "failed"
             job.error_message = result.get("error", "Unknown error")
             db.commit()
-            raise HTTPException(status_code=500, detail=f"Prediction failed: {job.error_message}")
+            error_type = result.get("error_type")
+            if error_type in {"ValueError", "TypeError"}:
+                status_code = 400
+            elif error_type == "TimeoutError":
+                status_code = 504
+            else:
+                status_code = 500
+            raise HTTPException(
+                status_code=status_code,
+                detail=f"Prediction failed: {job.error_message}",
+            )
         
         # Update job status
         job.status = "completed"
@@ -590,6 +626,201 @@ async def predict_sync(
         job.error_message = str(e)
         db.commit()
         raise HTTPException(status_code=500, detail=f"Prediction failed: {str(e)}")
+
+
+def _validate_ascn_request(request: schemas.PreprocessRequest, model: Optional[str]):
+    from otk_preprocess.workflow import discover_result_files
+
+    data_root = Path(ASCN_DATA_ROOT).expanduser().resolve()
+    input_path = Path(request.input_path).expanduser().resolve()
+    if not input_path.is_relative_to(data_root):
+        raise HTTPException(
+            status_code=403,
+            detail=f"input_path must be inside the configured ASCN data root: {data_root}",
+        )
+    if not input_path.is_dir():
+        raise HTTPException(status_code=400, detail="input_path must be a directory on the API server")
+    for current, directories, filenames in os.walk(input_path, followlinks=False):
+        for name in directories + filenames:
+            candidate = Path(current) / name
+            if candidate.is_symlink() and not candidate.resolve().is_relative_to(data_root):
+                raise HTTPException(
+                    status_code=403,
+                    detail="ASCN input contains a symbolic link outside the configured data root",
+                )
+    if request.extra_info is not None:
+        extra_info = Path(request.extra_info).expanduser().resolve()
+        if not extra_info.is_relative_to(data_root):
+            raise HTTPException(
+                status_code=403,
+                detail=f"extra_info must be inside the configured ASCN data root: {data_root}",
+            )
+        if not extra_info.is_file():
+            raise HTTPException(status_code=400, detail="extra_info must be a CSV file on the API server")
+    else:
+        extra_info = None
+    try:
+        discover_result_files(input_path)
+    except (ValueError, OSError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if model is not None and model not in resource_manager.get_available_models():
+        available = list(resource_manager.get_available_models())
+        raise HTTPException(status_code=400, detail=f"Invalid model '{model}'. Available: {available}")
+    return {
+        "kind": "ascn",
+        "input_path": str(input_path),
+        "extra_info": str(extra_info) if extra_info is not None else None,
+        "gene_build": request.gene_build,
+        "overlap": request.overlap,
+        "preferred_model": model,
+    }
+
+
+def _run_ascn_job(job: Job, task: dict, db: Session, update_statistics: bool = False):
+    from otk_preprocess.workflow import run_preprocessing_workflow
+
+    start = time.monotonic()
+    device_type = "cpu"
+    gpu_id = None
+    job.status = "processing"
+    job.updated_at = datetime.utcnow()
+    db.commit()
+    try:
+        output_dir = RESULTS_DIR / job.id
+        output_dir.mkdir(exist_ok=True)
+        data = run_preprocessing_workflow(
+            task["input_path"], task["gene_build"], task["extra_info"], task["overlap"]
+        )
+        if task["predict"]:
+            if data.empty:
+                raise ValueError("Preprocessing produced no gene-level records for prediction")
+            model_name = task["preferred_model"]
+            if model_name is None:
+                model_name, model_path = resource_manager.get_best_model()
+            else:
+                model_path = resource_manager.get_available_models().get(model_name)
+                if model_path is None:
+                    raise ValueError(f"Model '{model_name}' is no longer available")
+            device_type, gpu_id = resource_manager.select_device(model_path)
+            job.model_used = model_name
+            job.device_used = f"{device_type}:{gpu_id}" if gpu_id is not None else device_type
+            input_path = output_dir / "preprocessed_input.csv"
+            data.to_csv(input_path, index=False)
+            prediction_result = run_prediction_job(
+                job_id=job.id,
+                input_path=str(input_path),
+                output_dir=str(output_dir),
+                model_path=str(model_path),
+                device_type=device_type,
+                gpu_id=gpu_id,
+                timeout=task.get("timeout"),
+                threshold=task.get("threshold"),
+            )
+            if not prediction_result.get("success"):
+                error = prediction_result.get("error", "Prediction worker failed")
+                error_type = prediction_result.get("error_type")
+                if error_type in {"ValueError", "TypeError"}:
+                    raise ValueError(error)
+                if error_type == "TimeoutError":
+                    raise TimeoutError(error)
+                raise RuntimeError(error)
+            output_path = output_dir / "predictions.csv"
+            result_path = prediction_result.get("results_path")
+            if result_path and Path(result_path) != output_path:
+                output_path = Path(result_path)
+            if not output_path.is_file():
+                raise RuntimeError("Prediction worker completed without a predictions file")
+            import pandas as pd
+
+            data = pd.read_csv(output_path, dtype={"sample": str})
+        else:
+            output_path = output_dir / "preprocessed.csv"
+            data.to_csv(output_path, index=False)
+
+        elapsed = time.monotonic() - start
+        job.status = "completed"
+        job.completed_at = datetime.utcnow()
+        job.updated_at = job.completed_at
+        job.results_file_path = str(output_path)
+        job.total_rows = len(data)
+        job.total_samples = int(data["sample"].nunique()) if "sample" in data else 0
+        job.total_genes = int(data["gene_id"].nunique()) if "gene_id" in data else 0
+        job.processing_time = elapsed
+        db.commit()
+        if update_statistics:
+            _update_statistics(db, True, {
+                "total_rows": job.total_rows,
+                "total_samples": job.total_samples,
+                "processing_time": elapsed,
+            }, device_type)
+        return output_path
+    except Exception as exc:
+        db.rollback()
+        job.status = "failed"
+        job.error_message = str(exc)
+        job.updated_at = datetime.utcnow()
+        db.commit()
+        if update_statistics:
+            _update_statistics(db, False, {}, device_type)
+        raise
+    finally:
+        if task["predict"]:
+            resource_manager.release_resource(job.id, device_type, gpu_id)
+
+
+def _submit_ascn_job(request: schemas.PreprocessRequest, model: Optional[str], predict: bool,
+                     synchronous: bool, db: Session):
+    task = _validate_ascn_request(request, model)
+    task["predict"] = predict
+    job = Job(
+        id=str(uuid.uuid4()),
+        status="pending",
+        original_filename=Path(task["input_path"]).name or task["input_path"],
+        uploaded_file_path=None,
+    )
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+    task["job_id"] = job.id
+    task["timeout"] = getattr(request, "timeout", None)
+    task["threshold"] = getattr(request, "threshold", None)
+    if not synchronous:
+        active_jobs[job.id] = True
+        task_queue.put(task)
+        return job
+    try:
+        output_path = _run_ascn_job(job, task, db)
+    except TimeoutError as exc:
+        raise HTTPException(status_code=504, detail=str(exc), headers={"X-Job-ID": job.id}) from exc
+    except (ValueError, TypeError, OSError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc), headers={"X-Job-ID": job.id}) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"ASCN job failed: {exc}",
+                            headers={"X-Job-ID": job.id}) from exc
+    prefix = "predictions" if predict else "preprocessed"
+    return FileResponse(output_path, filename=f"{prefix}_{job.id}.csv", media_type="text/csv",
+                        headers={"X-Job-ID": job.id})
+
+
+@app.post("/api/v1/preprocess-predict", response_model=schemas.JobResponse)
+def preprocess_predict(request: schemas.PreprocessPredictRequest, db: Session = Depends(get_db)):
+    return _submit_ascn_job(request, request.model, True, False, db)
+
+
+@app.post("/api/v1/preprocess-predict-sync")
+def preprocess_predict_sync(request: schemas.PreprocessPredictRequest, db: Session = Depends(get_db)):
+    return _submit_ascn_job(request, request.model, True, True, db)
+
+
+@app.post("/api/v1/preprocess", response_model=schemas.JobResponse)
+def preprocess(request: schemas.PreprocessRequest, db: Session = Depends(get_db)):
+    return _submit_ascn_job(request, None, False, False, db)
+
+
+@app.post("/api/v1/preprocess-sync")
+def preprocess_sync(request: schemas.PreprocessRequest, db: Session = Depends(get_db)):
+    return _submit_ascn_job(request, None, False, True, db)
+
 
 @app.get("/api/v1/jobs/recent")
 async def get_recent_jobs(limit: int = 50, db: Session = Depends(get_db)):
@@ -648,7 +879,7 @@ async def download_results(job_id: str, db: Session = Depends(get_db)):
     
     return FileResponse(
         job.results_file_path,
-        filename=f"predictions_{job_id}.csv",
+        filename=f"{Path(job.results_file_path).stem}_{job_id}.csv",
         media_type="text/csv"
     )
 
@@ -719,7 +950,7 @@ async def health_check():
     
     return {
         "status": "healthy",
-        "version": "1.0.0",
+        "version": OTK_API_VERSION,
         "gpu_available": system_stats["gpu"]["available"],
         "gpu_count": system_stats["gpu"]["count"],
         "cpu_count": system_stats["cpu"]["count"],
@@ -1420,10 +1651,23 @@ async def license_page(lang: str = Query(default="en", description="Language cod
     nav = get_nav_html(t, lang, "license")
     footer = get_footer_html(t, lang)
 
-    license_path = Path(__file__).parent.parent.parent / "LICENSE"
+    license_path = Path(__file__).parent / "LICENSE"
     try:
-        with open(license_path, 'r', encoding='utf-8') as f:
-            license_content = f.read()
+        if license_path.is_file():
+            license_content = license_path.read_text(encoding="utf-8")
+        else:
+            from importlib.metadata import distribution
+
+            package = distribution("otk-ecdna")
+            license_files = [
+                package.locate_file(file)
+                for file in package.files or []
+                if Path(file).name == "LICENSE"
+                or str(file) == "LICENSE"
+            ]
+            if not license_files:
+                raise FileNotFoundError("Installed distribution does not contain LICENSE")
+            license_content = Path(license_files[0]).read_text(encoding="utf-8")
     except Exception as e:
         license_content = f"Error loading license: {e}"
 

@@ -10,6 +10,13 @@ developed for extrachromosomal DNA (ecDNA) prediction. The models were trained o
 a large-scale dataset with severe class imbalance and evaluated using multiple
 performance metrics including auPRC, AUC, Precision, Recall, and F1-score.
 
+> **Evaluation integrity warning (2026-12-09):** the archived `xgb_tuned`
+> training script used the held-out test split for early stopping and decision
+> threshold selection. Its reported test metrics and derived recommendations are
+> contaminated and must not be used for release acceptance. Thresholds for the
+> repaired workflow are selected on validation only; see `README.md` and
+> `scripts/evaluate_models.py`.
+
 ## Dataset Description
 
 ### Sample Distribution
@@ -111,12 +118,15 @@ performance metrics including auPRC, AUC, Precision, Recall, and F1-score.
 
 ### Test Set Performance (Primary Evaluation)
 
+The `xgb_tuned` row below is retained only as a historical record and is **not**
+an independent held-out result.
+
 | Model | auPRC | AUC | Precision | Recall | Specificity | F1-Score |
 |-------|-------|-----|-----------|--------|-------------|----------|
 | xgb_new | **0.8339** | 0.9980 | 0.6463 | 0.7454 | 0.9985 | 0.6923 |
 | tabpfn | **0.8323** | 0.9971 | 0.7723 | 0.6504 | 0.9993 | 0.7061 |
 | deep_residual | **0.8132** | 0.9953 | 0.9338 | 0.5339 | 0.9999 | 0.6794 |
-| xgb_tuned | **0.8065** | 0.9970 | 0.7900 | 0.7982 | 0.9992 | 0.7941 |
+| xgb_tuned (invalid) | **0.8065** | 0.9970 | 0.7900 | 0.7982 | 0.9992 | 0.7941 |
 | optimized_residual | **0.7906** | 0.9962 | 0.8058 | 0.6300 | 0.9994 | 0.7072 |
 | baseline_mlp | **0.7663** | 0.9910 | 0.9777 | 0.4864 | 1.0000 | 0.6497 |
 | dgit_super | **0.7662** | 0.9926 | 0.9768 | 0.4068 | 1.0000 | 0.5744 |
@@ -165,7 +175,7 @@ performance metrics including auPRC, AUC, Precision, Recall, and F1-score.
 | transformer | 0.6875 | 0.9922 | 0.8854 | 0.5268 | 0.9997 | 0.6605 |
 | xgb_new | 0.8339 | 0.9980 | 0.6463 | 0.7454 | 0.9985 | 0.6923 |
 | xgb_paper | 0.7138 | 0.9566 | 0.8620 | 0.7186 | 0.9996 | 0.7838 |
-| xgb_tuned | 0.8065 | 0.9970 | 0.7900 | 0.7982 | 0.9992 | 0.7941 |
+| xgb_tuned (invalid) | 0.8065 | 0.9970 | 0.7900 | 0.7982 | 0.9992 | 0.7941 |
 
 ## Sample-Level Performance (Circular Detection)
 
@@ -178,7 +188,7 @@ A sample is predicted as circular if any gene in the sample is predicted positiv
 |-------|-------|-----|----------|-----------|--------|-------------|------------|-----|---------|
 | deep_residual | **1.0000** | 1.0000 | 0.8250 | 1.0000 | 0.7742 | 1.0000 | 0.7742 | 0.8727 | 40 |
 | optimized_residual | **0.9990** | 0.9964 | 0.9250 | 1.0000 | 0.9032 | 1.0000 | 0.9032 | 0.9492 | 40 |
-| xgb_tuned | **0.9990** | 0.9964 | 0.9750 | 1.0000 | 0.9677 | 1.0000 | 0.9677 | 0.9836 | 40 |
+| xgb_tuned (invalid) | **0.9990** | 0.9964 | 0.9750 | 1.0000 | 0.9677 | 1.0000 | 0.9677 | 0.9836 | 40 |
 | xgb_new | **0.9979** | 0.9928 | 0.9500 | 1.0000 | 0.9355 | 1.0000 | 0.9355 | 0.9667 | 40 |
 | xgb_paper | **0.9913** | 0.9677 | 0.9000 | 1.0000 | 0.8710 | 1.0000 | 0.8710 | 0.9310 | 40 |
 | baseline_mlp | **0.9894** | 0.9642 | 0.8000 | 1.0000 | 0.7419 | 1.0000 | 0.7419 | 0.8519 | 40 |
@@ -227,14 +237,17 @@ A sample is predicted as circular if any gene in the sample is predicted positiv
 
 ## Best Model Recommendations
 
+The `xgb_tuned` entries marked as historical are excluded from release model
+selection until the model is retrained without test-set leakage.
+
 | Metric | Best Model | Value |
 |--------|------------|-------|
 | **Best auPRC** | xgb_new | 0.8339 |
 | **Best AUC** | xgb_new | 0.9980 |
-| **Best F1-Score** | xgb_tuned | 0.7941 |
+| **Best F1-Score (valid test only)** | xgb_paper | 0.7838 |
 | **Best Precision** | baseline_mlp | 0.9777 |
-| **Best Recall** | xgb_tuned | 0.7982 |
-| **Best Generalization** | xgb_tuned | Gap: 0.0001 |
+| **Best Recall (valid test only)** | xgb_new | 0.7454 |
+| **Best Generalization (valid test only)** | tabpfn | Gap: 0.0018 |
 | **Best Sample-Level auPRC** | deep_residual | 1.0000 |
 
 ## Usage Guidelines
@@ -256,7 +269,7 @@ While **auPRC** (Area under Precision-Recall Curve) is the primary optimization 
 1. **For research validation**: Use high-precision models (e.g., baseline_mlp with 97.77% precision) to minimize false positives in downstream experiments.
 2. **For screening applications**: Use high-recall models (e.g., xgb_new with 74.54% recall) to capture most ecDNA-positive genes.
 3. **For balanced applications**: Consider F1-score optimized models (e.g., xgb_paper with 78.38% F1) for a good trade-off.
-4. **For sample-level detection**: All models achieve >98% sample-level auPRC, making them reliable for detecting ecDNA-containing samples.
+4. **For sample-level detection**: Internal sample-level auPRC varies by model; external and clinical validation are required before clinical use.
 
 ## Architecture Details
 
@@ -442,8 +455,8 @@ for ecDNA prediction on this challenging imbalanced dataset.
 ### Key Findings
 
 1. **Best Overall Performance**: xgb_new (auPRC: 0.8339, AUC: 0.9980)
-2. **Best F1-Score**: xgb_tuned (F1: 0.7941), balancing precision and recall
-3. **Best Generalization**: xgb_tuned (train-val gap: 0.0001)
+2. **Best F1-Score among valid test results**: xgb_paper (F1: 0.7838), balancing precision and recall
+3. **Best Generalization among valid test results**: tabpfn (train-val gap: 0.0018)
 
 ### Model Architecture Insights
 
@@ -451,14 +464,13 @@ for ecDNA prediction on this challenging imbalanced dataset.
   outperformed neural network models (best: tabpfn, auPRC: 0.8323)
   on gene-level prediction, likely due to better handling of tabular data and feature interactions.
 
-- **Sample-Level Detection**: All models achieved >98% sample-level auPRC, indicating
-  excellent performance for the clinical task of identifying samples containing circular ecDNA.
+- **Sample-Level Detection**: Valid models show high internal sample-level auPRC, but external and clinical validation are still required.
 
 ### Clinical Implications
 
-The high sample-level performance (auPRC > 0.98) suggests these models are suitable
-for clinical screening applications. The gene-level performance varies, allowing
-users to select models based on their specific precision/recall requirements.
+These internal test results do not establish clinical suitability. External validation,
+calibration, and prospective evaluation are required before clinical use. Gene-level
+performance varies, so model selection must consider the intended precision/recall trade-off.
 
 ## Methods
 

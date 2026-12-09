@@ -12,6 +12,27 @@ import numpy as np
 from pathlib import Path
 
 
+def find_optimal_threshold(y_true, y_prob):
+    """Select the F1-maximizing threshold from calibration data only."""
+    from sklearn.metrics import precision_recall_curve
+
+    labels = np.asarray(y_true)
+    probabilities = np.asarray(y_prob, dtype=float)
+    if labels.ndim != 1 or probabilities.ndim != 1 or len(labels) != len(probabilities):
+        raise ValueError("y_true and y_prob must be one-dimensional arrays of equal length")
+    if len(labels) == 0:
+        raise ValueError("Threshold calibration requires at least one sample")
+    if not np.isfinite(probabilities).all():
+        raise ValueError("Threshold calibration probabilities must be finite")
+    precision, recall, thresholds = precision_recall_curve(y_true, y_prob)
+    if len(thresholds) == 0:
+        return 0.5
+    f1_scores = 2 * precision[:-1] * recall[:-1] / (
+        precision[:-1] + recall[:-1] + 1e-10
+    )
+    return float(thresholds[int(np.argmax(f1_scores))])
+
+
 class BaseEcDNAModel(ABC):
     """
     Abstract base class for all ecDNA prediction models.
@@ -36,6 +57,10 @@ class BaseEcDNAModel(ABC):
         self.config = config or {}
         self.is_fitted = False
         self.optimal_threshold = 0.5
+
+    @staticmethod
+    def _find_optimal_threshold(y_true, y_prob):
+        return find_optimal_threshold(y_true, y_prob)
         
     @abstractmethod
     def fit(
@@ -85,8 +110,11 @@ class BaseEcDNAModel(ABC):
         Returns:
             Array of binary predictions
         """
-        probs = self.predict_proba(X)
+        probs = np.asarray(self.predict_proba(X), dtype=np.float64)
         threshold = threshold if threshold is not None else self.optimal_threshold
+        threshold = float(threshold)
+        if not np.isfinite(threshold) or not 0 <= threshold <= 1:
+            raise ValueError("Prediction threshold must be a finite number between 0 and 1")
         return (probs >= threshold).astype(int)
     
     def evaluate_gene_level(
@@ -108,7 +136,7 @@ class BaseEcDNAModel(ABC):
         """
         from sklearn.metrics import precision_recall_curve, auc, roc_auc_score, f1_score, precision_score, recall_score
         
-        probs = self.predict_proba(X)
+        probs = np.asarray(self.predict_proba(X), dtype=np.float64)
         preds = self.predict(X, threshold)
         
         # Calculate auPRC
@@ -116,10 +144,11 @@ class BaseEcDNAModel(ABC):
         auprc = auc(recall, precision)
         
         # Calculate confusion matrix
-        tp = ((preds == 1) & (y == 1)).sum()
-        fp = ((preds == 1) & (y == 0)).sum()
-        fn = ((preds == 0) & (y == 1)).sum()
-        tn = ((preds == 0) & (y == 0)).sum()
+        labels = np.asarray(y)
+        tp = ((preds == 1) & (labels == 1)).sum()
+        fp = ((preds == 1) & (labels == 0)).sum()
+        fn = ((preds == 0) & (labels == 1)).sum()
+        tn = ((preds == 0) & (labels == 0)).sum()
         
         # Calculate other metrics
         metrics = {
@@ -160,12 +189,19 @@ class BaseEcDNAModel(ABC):
         """
         from sklearn.metrics import precision_recall_curve, auc, roc_auc_score, accuracy_score
         
-        probs = self.predict_proba(X)
+        probs = np.asarray(self.predict_proba(X), dtype=np.float64)
+        threshold = self.optimal_threshold if threshold is None else float(threshold)
+        if not np.isfinite(threshold) or not 0 <= threshold <= 1:
+            raise ValueError("Prediction threshold must be a finite number between 0 and 1")
+        labels = np.asarray(y)
+        sample_ids = np.asarray(samples)
+        if labels.ndim != 1 or sample_ids.ndim != 1 or len(labels) != len(sample_ids) or len(labels) != len(probs):
+            raise ValueError("y, samples, and predictions must have equal one-dimensional lengths")
         
         # Aggregate to sample level
         results_df = pd.DataFrame({
-            'sample': samples,
-            'y': y,
+            'sample': sample_ids,
+            'y': labels,
             'prob': probs
         })
         
@@ -176,7 +212,7 @@ class BaseEcDNAModel(ABC):
         
         y_true = sample_agg['y'].values
         y_prob = sample_agg['prob'].values
-        y_pred = (y_prob >= (threshold if threshold is not None else self.optimal_threshold)).astype(int)
+        y_pred = (y_prob >= threshold).astype(int)
         
         # Calculate metrics
         precision, recall, _ = precision_recall_curve(y_true, y_prob)

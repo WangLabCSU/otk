@@ -134,11 +134,7 @@ class TabPFNModel(BaseEcDNAModel):
         return self
     
     def _find_optimal_threshold(self, y_true, y_prob):
-        from sklearn.metrics import precision_recall_curve
-        precision, recall, thresholds = precision_recall_curve(y_true, y_prob)
-        f1_scores = 2 * (precision * recall) / (precision + recall + 1e-10)
-        optimal_idx = np.argmax(f1_scores)
-        return float(thresholds[optimal_idx]) if optimal_idx < len(thresholds) else 0.5
+        return BaseEcDNAModel._find_optimal_threshold(y_true, y_prob)
     
     def predict_proba(self, X, batch_size: int = 10000) -> np.ndarray:
         """Predict probabilities with ensemble averaging"""

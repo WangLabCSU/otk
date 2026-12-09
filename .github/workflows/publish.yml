@@ -13,6 +13,7 @@ permissions:
 jobs:
   pypi-publish:
     name: Upload release to PyPI
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -22,6 +23,15 @@ jobs:
       id-token: write
 
     steps:
+      - name: Validate release tag
+        env:
+          RELEASE_REF: ${{ github.ref }}
+        run: |
+          if [[ ! "$RELEASE_REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Publishing requires a version tag such as v1.2.3 or v1.2.3-rc.1; got $RELEASE_REF"
+            exit 1
+          fi
+
       - name: Checkout code
         uses: actions/checkout@v4
 
@@ -30,7 +40,7 @@ jobs:
         with:
           python-version: '3.10'
 
-      - name: Sync version references with tag
+      - name: Require tag to match source version
         run: |
           TAG_VERSION="${GITHUB_REF#refs/tags/v}"
           PKG_VERSION=$(grep '^version = ' pyproject.toml | head -1 | sed 's/.*"\(.*\)".*/\1/')
@@ -40,31 +50,39 @@ jobs:
             exit 0
           fi
 
-          echo "⟳ Syncing version in workspace: $PKG_VERSION → $TAG_VERSION"
-          echo "  (in-place only — repo sources are not modified)"
-
-          sed -i "s/^version = \".*\"/version = \"$TAG_VERSION\"/" pyproject.toml
-          sed -i "s/__version__ = \".*\"/__version__ = \"$TAG_VERSION\"/" src/otk/__init__.py
-          sed -i "s/__version__ = \".*\"/__version__ = \"$TAG_VERSION\"/" otk_api/__init__.py
-          sed -i "s/\*\*Version\*\*: .*/**Version**: $TAG_VERSION/" otk_api/README.md
-          sed -i "s/version: str = \".*\"/version: str = \"$TAG_VERSION\"/" otk_api/api/schemas.py
-          sed -i "s/version=\".*\"/version=\"$TAG_VERSION\"/" otk_api/api/main.py
-          sed -i "s/version=\".*\"/version=\"$TAG_VERSION\"/" setup.py
-
-          echo "✓ Workspace version synced — package will be built as $TAG_VERSION"
+          echo "::error::Tag v${TAG_VERSION} does not match source version ${PKG_VERSION}; update and test the source version before tagging"
+          exit 1
 
       - name: Install build dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install build
+          pip install build twine
+          pip install -e ".[dev]"
+
+      - name: Run release gate tests
+        env:
+          OTK_BASE_PATH: ""
+        run: python -m pytest -q tests
 
       - name: Build package
         run: python -m build
 
+      - name: Check package metadata
+        run: python -m twine check dist/*
+
+      - name: Smoke test installed wheel
+        run: |
+          python -m venv --system-site-packages /tmp/otk-release-smoke
+          /tmp/otk-release-smoke/bin/pip install --no-deps dist/*.whl
+          cd /tmp
+          SAMPLE=$(/tmp/otk-release-smoke/bin/python -c 'from pathlib import Path; import otk_api; print(Path(otk_api.__file__).parent / "sample_data" / "sample.csv")')
+          /tmp/otk-release-smoke/bin/otk predict --input "$SAMPLE" --output /tmp/otk-release-smoke-predictions.csv --model xgb_new
+          /tmp/otk-release-smoke/bin/python -c 'import pandas as pd; result = pd.read_csv("/tmp/otk-release-smoke-predictions.csv"); assert len(result) == 3; assert {"prediction_prob", "prediction", "sample_level_prediction"} <= set(result.columns)'
+          cd /tmp
+          DATABASE_URL=sqlite:////tmp/otk-release-smoke-api.db OTK_BASE_PATH='' /tmp/otk-release-smoke/bin/python -c 'from fastapi.testclient import TestClient; from otk_api.api.main import app; client = TestClient(app); response = client.get("/web/license?lang=en"); assert response.status_code == 200; assert "Error loading license" not in response.text; assert "ACADEMIC NON-COMMERCIAL SOFTWARE LICENSE" in response.text'
+
       - name: Publish package distributions to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          skip-existing: true
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2

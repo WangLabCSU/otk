@@ -122,7 +122,9 @@ def update_model_gene_level_metrics(model_name: str, model_dir: Path, splits: Di
             threshold = gene_level[split_name].get('threshold', predictor.optimal_threshold)
             
             X, feature_names = predictor.prepare_features(df)
-            probs = predictor.predict_proba(X, feature_names=feature_names)
+            probs = np.asarray(
+                predictor.predict_proba(X, feature_names=feature_names), dtype=np.float64
+            )
             preds = (probs >= threshold).astype(int)
             
             tp, fp, fn, tn = calculate_confusion_matrix(y.values, preds)

@@ -2,6 +2,7 @@ import pandas as pd
 import numpy as np
 from typing import Dict, List, Any, Tuple
 from .config import REQUIRED_COLUMNS, OPTIONAL_COLUMNS, CN_COLUMNS, VALID_CANCER_TYPES, DEFAULT_COLUMN_VALUES
+from otk.predict.predictor import MEASURED_PREDICTION_COLUMNS
 
 class DataValidator:
     def __init__(self):
@@ -17,7 +18,7 @@ class DataValidator:
         self.column_status = {}
         
         try:
-            df = pd.read_csv(file_path)
+            df = pd.read_csv(file_path, dtype={"sample": str})
         except Exception as e:
             self.errors.append(f"无法读取CSV文件: {str(e)}")
             return self._get_report(df=None)
@@ -51,7 +52,14 @@ class DataValidator:
                 self.column_status[col] = "missing"
                 # Check if this column has a default value
                 if col in DEFAULT_COLUMN_VALUES:
-                    self.warnings.append(f"可选列缺失: {col}，将使用默认值 {DEFAULT_COLUMN_VALUES[col]}")
+                    if col in MEASURED_PREDICTION_COLUMNS:
+                        self.warnings.append(
+                            f"关键测量列缺失: {col}；需要该特征的模型将拒绝此输入，不会用默认值代替"
+                        )
+                    else:
+                        self.warnings.append(
+                            f"可选列缺失: {col}，将使用默认值 {DEFAULT_COLUMN_VALUES[col]}"
+                        )
                 elif col in ["age", "gender"]:
                     self.warnings.append(f"可选列缺失: {col}，将使用默认值")
         

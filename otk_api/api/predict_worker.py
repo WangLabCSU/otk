@@ -27,7 +27,7 @@ for candidate in (str(REPO_ROOT), str(SRC_DIR)):
     if candidate not in sys.path:
         sys.path.insert(0, candidate)
 
-from otk_api.api.predictor_wrapper import PredictorWrapper, fill_missing_columns
+from otk_api.api.predictor_wrapper import PredictorWrapper
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run a single OTK prediction job")
@@ -37,21 +37,18 @@ def main() -> int:
     parser.add_argument("--model", required=True)
     parser.add_argument("--device-type", default="cpu")
     parser.add_argument("--gpu-id", type=int, default=None)
+    parser.add_argument("--threshold", type=float, default=None)
     parser.add_argument("--result-file", required=True)
     args = parser.parse_args()
 
     result = {"success": False, "job_id": args.job_id}
+    wrapper = None
 
     try:
-        from otk_api.api.config import UPLOAD_DIR
-
-        processed_path = Path(UPLOAD_DIR) / f"{args.job_id}_processed.csv"
-        if not fill_missing_columns(args.input_path, str(processed_path)):
-            processed_path = Path(args.input_path)
-
-        wrapper = PredictorWrapper(args.model, args.device_type, args.gpu_id)
-        result = wrapper.predict(str(processed_path), args.output_dir)
-        wrapper.cleanup()
+        wrapper = PredictorWrapper(
+            args.model, args.device_type, args.gpu_id, threshold=args.threshold
+        )
+        result = wrapper.predict(args.input_path, args.output_dir)
 
         result["job_id"] = args.job_id
         result["model_used"] = Path(args.model).parent.name
@@ -65,8 +62,15 @@ def main() -> int:
             "success": False,
             "job_id": args.job_id,
             "error": str(exc),
+            "error_type": type(exc).__name__,
             "error_trace": traceback.format_exc(),
         }
+    finally:
+        if wrapper is not None:
+            try:
+                wrapper.cleanup()
+            except Exception:
+                pass
 
     Path(args.result_file).write_text(json.dumps(result, default=str))
     return 0 if result.get("success") else 1

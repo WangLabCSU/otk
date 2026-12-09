@@ -46,6 +46,29 @@ logger = logging.getLogger(__name__)
 
 RANDOM_SEED = 2026
 
+
+def validate_prediction_threshold(threshold):
+    """Return a finite probability threshold in the closed unit interval."""
+    try:
+        value = float(threshold)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Prediction threshold must be a finite number between 0 and 1") from exc
+    if not np.isfinite(value) or not 0 <= value <= 1:
+        raise ValueError("Prediction threshold must be a finite number between 0 and 1")
+    return value
+
+
+MEASURED_PREDICTION_COLUMNS = frozenset({
+    'minor_cn',
+    'purity',
+    'ploidy',
+    'intersect_ratio',
+    'pLOH',
+    'AScore',
+    'cna_burden',
+    *(f'CN{i}' for i in range(1, 20)),
+})
+
 # Large models that may need downloading from GitHub Release
 LARGE_MODEL_NAMES = ['tabpfn']
 
@@ -162,6 +185,7 @@ class UnifiedPredictor:
         self.model_type = None
         self.config = None
         self._device = None
+        self.optimal_threshold = validate_prediction_threshold(self.optimal_threshold)
 
         # Ensure model file exists (auto-download for large models)
         self.model_path = _ensure_model_file(self.model_path, auto_download)
@@ -226,6 +250,11 @@ class UnifiedPredictor:
         
         if isinstance(data, dict):
             self.model = data.get('model', data.get('xgb_model'))
+            if 'base_score' in data:
+                self.model.set_param({
+                    'base_score': float(data['base_score']),
+                    'boost_from_average': int(data.get('boost_from_average', 1)),
+                })
             self.optimal_threshold = data.get('optimal_threshold', 0.5)
             # Try to get feature_names from data, fallback to model's feature_names
             self.feature_names = data.get('feature_names', None)
@@ -239,7 +268,7 @@ class UnifiedPredictor:
             if hasattr(self.model, 'feature_names') and self.model.feature_names:
                 self.feature_names = self.model.feature_names
         
-        self.optimal_threshold = float(self.optimal_threshold)
+        self.optimal_threshold = validate_prediction_threshold(self.optimal_threshold)
         logger.info(f"XGBoost model loaded, threshold: {self.optimal_threshold:.4f}")
         if self.feature_names:
             logger.info(f"Feature names: {len(self.feature_names)} features")
@@ -255,7 +284,7 @@ class UnifiedPredictor:
         else:
             self.model = data
         
-        self.optimal_threshold = float(self.optimal_threshold)
+        self.optimal_threshold = validate_prediction_threshold(self.optimal_threshold)
         logger.info(f"TabPFN model loaded with {len(self.model) if isinstance(self.model, list) else 1} estimators")
     
     def _load_neural_model(self):
@@ -265,7 +294,9 @@ class UnifiedPredictor:
 
         self.optimal_threshold = checkpoint.get('optimal_threshold', 0.5)
         if self.optimal_threshold is not None:
-            self.optimal_threshold = float(self.optimal_threshold)
+            self.optimal_threshold = validate_prediction_threshold(self.optimal_threshold)
+        else:
+            self.optimal_threshold = 0.5
 
         # Try to determine model architecture from config
         config = checkpoint.get('config', {})
@@ -298,13 +329,24 @@ class UnifiedPredictor:
                 # TabPFN
                 self.model_type = 'tabpfn'
                 self.model = data['models']
-                self.optimal_threshold = float(data.get('optimal_threshold', 0.5))
+                self.optimal_threshold = validate_prediction_threshold(
+                    data.get('optimal_threshold', 0.5)
+                )
             elif 'model' in data or hasattr(data.get('model', None), 'predict'):
                 # XGBoost
                 self.model_type = 'xgboost'
                 self.model = data.get('model', data)
-                self.optimal_threshold = float(data.get('optimal_threshold', 0.5))
+                if 'base_score' in data:
+                    self.model.set_param({
+                        'base_score': float(data['base_score']),
+                        'boost_from_average': int(data.get('boost_from_average', 1)),
+                    })
+                self.optimal_threshold = validate_prediction_threshold(
+                    data.get('optimal_threshold', 0.5)
+                )
                 self.feature_names = data.get('feature_names', None)
+                if self.feature_names is None:
+                    self.feature_names = data.get('features', None)
             else:
                 raise ValueError("Unknown pickle model format")
         else:
@@ -326,7 +368,7 @@ class UnifiedPredictor:
             )
 
         self.model_type = 'neural'
-        self.optimal_threshold = float(data.get('optimal_threshold', 0.5))
+        self.optimal_threshold = validate_prediction_threshold(data.get('optimal_threshold', 0.5))
 
         # Prefer config.yml (full feature/architecture config) over the
         # checkpoint-embedded config, matching the historical behaviour.
@@ -396,8 +438,7 @@ class UnifiedPredictor:
         # Find project root: otk/otk/otk_api -> otk/otk
         current = Path(__file__).resolve()
         # otk/predict/predictor.py -> otk/src/otk -> otk/src -> otk
-        project_root = current.parent.parent.parent.parent
-        gene_freq_path = project_root / 'src' / 'otk' / 'data' / 'gene_frequencies.csv'
+        gene_freq_path = current.parent.parent / 'data' / 'gene_frequencies.csv'
         
         if gene_freq_path.exists():
             gene_freqs = pd.read_csv(gene_freq_path)
@@ -417,6 +458,30 @@ class UnifiedPredictor:
     
     def prepare_features(self, df):
         """Prepare features for prediction - matches XGBNewModel.prepare_features"""
+        required_input_columns = {'sample', 'gene_id'}
+        missing_input = sorted(required_input_columns.difference(df.columns))
+        if missing_input:
+            raise ValueError(
+                "Prediction input is missing required identifiers: "
+                + ", ".join(missing_input)
+            )
+        if df[['sample', 'gene_id']].isna().any().any():
+            raise ValueError("Prediction input must have nonmissing sample and gene_id values")
+        if df['sample'].astype(str).str.strip().eq('').any() or df['gene_id'].astype(str).str.strip().eq('').any():
+            raise ValueError("Prediction input must have nonempty sample and gene_id values")
+        duplicated = df.duplicated(['sample', 'gene_id'], keep=False)
+        if duplicated.any():
+            examples = (
+                df.loc[duplicated, ['sample', 'gene_id']]
+                .drop_duplicates()
+                .head(5)
+                .to_dict('records')
+            )
+            raise ValueError(
+                "Prediction input must contain one row per sample/gene pair; "
+                f"duplicate examples: {examples}"
+            )
+
         # Handle total_cn -> segVal conversion (for xgb_paper compatibility)
         if 'total_cn' in df.columns and 'segVal' not in df.columns:
             df = df.copy()
@@ -428,7 +493,14 @@ class UnifiedPredictor:
         # segVal is required
         if 'segVal' not in df.columns:
             raise ValueError("segVal is a required feature but not found in input data")
-        feature_df['segVal'] = df['segVal'].fillna(0)
+        segment_copy_number = pd.to_numeric(df['segVal'], errors='coerce')
+        if segment_copy_number.isna().any() or not np.isfinite(segment_copy_number.to_numpy(dtype=float)).all():
+            raise ValueError("segVal must contain finite numeric total copy-number values")
+        if (segment_copy_number < 0).any():
+            raise ValueError("segVal must contain nonnegative total copy-number values")
+        df = df.copy()
+        df['segVal'] = segment_copy_number
+        feature_df['segVal'] = segment_copy_number
         
         # Core features with defaults
         for f in ['minor_cn', 'purity', 'ploidy', 'pLOH', 'AScore', 'cna_burden']:
@@ -444,23 +516,15 @@ class UnifiedPredictor:
             feature_df['intersect_ratio'] = 1.0
         
         # Frequency features - use gene_frequencies.csv as prior if not in input
-        gene_ids = df['gene_id'].tolist() if 'gene_id' in df.columns else []
+        gene_ids = df['gene_id'] if 'gene_id' in df.columns else pd.Series(index=df.index, dtype=object)
         for f in ['freq_Linear', 'freq_BFB', 'freq_Circular', 'freq_HR']:
+            gene_prior = gene_ids.map(
+                lambda gene_id: self.gene_freqs.get(gene_id, {}).get(f, np.nan)
+            )
             if f in df.columns:
-                feature_df[f] = df[f].copy()
-                if gene_ids and self.gene_freqs:
-                    for idx in feature_df[f].index[feature_df[f].isna()]:
-                        gene_id = gene_ids[idx] if idx < len(gene_ids) else None
-                        if gene_id and gene_id in self.gene_freqs:
-                            feature_df.loc[idx, f] = self.gene_freqs[gene_id].get(f, 0)
-                feature_df[f] = feature_df[f].fillna(0)
+                feature_df[f] = df[f].fillna(gene_prior).fillna(0)
             else:
-                feature_df[f] = 0
-                if gene_ids and self.gene_freqs:
-                    feature_df[f] = [
-                        self.gene_freqs.get(gene_id, {}).get(f, 0) 
-                        for gene_id in gene_ids
-                    ]
+                feature_df[f] = gene_prior.fillna(0)
         
         # CN signatures
         for i in range(1, 20):
@@ -515,35 +579,18 @@ class UnifiedPredictor:
             feature_df['ascore_adj'] = 0
         
         for f in ['freq_Circular', 'freq_BFB', 'freq_HR']:
-            if f in df.columns:
-                feature_df[f'has_{f.split("_")[1].lower()}'] = (df[f] > 0).astype(int)
-            else:
-                feature_df[f'has_{f.split("_")[1].lower()}'] = 0
+            feature_df[f'has_{f.split("_")[1].lower()}'] = (feature_df[f] > 0).astype(int)
         
         freq_cols = ['freq_Linear', 'freq_BFB', 'freq_Circular', 'freq_HR']
-        if all(c in df.columns for c in freq_cols):
-            feature_df['amplicon_type_count'] = (df[freq_cols] > 0).sum(axis=1)
-        else:
-            feature_df['amplicon_type_count'] = 0
+        feature_df['amplicon_type_count'] = (feature_df[freq_cols] > 0).sum(axis=1)
         
         cn_cols = [f'CN{i}' for i in range(1, 20)]
-        existing_cn = [c for c in cn_cols if c in df.columns]
-        if existing_cn:
-            feature_df['cn_sig_diversity'] = (df[existing_cn] > 0).sum(axis=1)
-            feature_df['max_cn_sig'] = df[existing_cn].max(axis=1)
-        else:
-            feature_df['cn_sig_diversity'] = 0
-            feature_df['max_cn_sig'] = 0
+        feature_df['cn_sig_diversity'] = (feature_df[cn_cols] > 0).sum(axis=1)
+        feature_df['max_cn_sig'] = feature_df[cn_cols].max(axis=1)
         
-        if 'purity' in df.columns and 'ploidy' in df.columns:
-            feature_df['purity_x_ploidy'] = df['purity'] * df['ploidy']
-        else:
-            feature_df['purity_x_ploidy'] = 0
+        feature_df['purity_x_ploidy'] = feature_df['purity'] * feature_df['ploidy']
         
-        if 'pLOH' in df.columns:
-            feature_df['has_loh'] = (df['pLOH'] > 0.1).astype(int)
-        else:
-            feature_df['has_loh'] = 0
+        feature_df['has_loh'] = (feature_df['pLOH'] > 0.1).astype(int)
         
         # Get feature columns from model's saved feature_names, config, or use all
         if hasattr(self, 'feature_names') and self.feature_names:
@@ -552,13 +599,89 @@ class UnifiedPredictor:
             feature_cols = self.config['data']['features']
         else:
             feature_cols = [c for c in feature_df.columns if c not in ['sample', 'gene_id', 'y', 'type']]
-        
+
+        measured_feature_sources = {
+            column: (column,)
+            for column in MEASURED_PREDICTION_COLUMNS
+        }
+        measured_feature_sources.update({
+            'cn_imbalance': ('ploidy',),
+            'allele_imbalance': ('minor_cn',),
+            'cna_burden_adj': ('cna_burden', 'purity'),
+            'ascore_adj': ('AScore', 'purity'),
+            'purity_x_ploidy': ('purity', 'ploidy'),
+            'has_loh': ('pLOH',),
+            'cn_sig_diversity': tuple(f'CN{i}' for i in range(1, 20)),
+            'max_cn_sig': tuple(f'CN{i}' for i in range(1, 20)),
+            'freq_Linear': ('gene_id',),
+            'freq_BFB': ('gene_id',),
+            'freq_Circular': ('gene_id',),
+            'freq_HR': ('gene_id',),
+            'has_circular': ('gene_id',),
+            'has_bfb': ('gene_id',),
+            'has_hr': ('gene_id',),
+            'amplicon_type_count': ('gene_id',),
+        })
+        measured_sources = {
+            source
+            for feature in feature_cols
+            for source in measured_feature_sources.get(feature, ())
+        }
+        missing_measured = sorted(
+            source
+            for source in measured_sources
+            if source not in df.columns or df[source].isna().any()
+        )
+        if missing_measured:
+            raise ValueError(
+                "Prediction requires measured biological features; missing or null columns: "
+                + ", ".join(missing_measured)
+                + ". Use an ASCAT/FACETS/Sequenza result directory or provide these columns "
+                "in the gene-level input. Defaults are not used for model-critical features."
+            )
+
+        numeric_sources = sorted(measured_sources.difference({'gene_id'}))
+        for source in numeric_sources:
+            numeric_values = pd.to_numeric(df[source], errors='coerce')
+            if numeric_values.isna().any() or not np.isfinite(numeric_values.to_numpy(dtype=float)).all():
+                raise ValueError(f"{source} must contain finite numeric values")
+            df[source] = numeric_values
+
+        bounded_features = {
+            'purity': (0, 1),
+            'pLOH': (0, 1),
+            'cna_burden': (0, 1),
+            'intersect_ratio': (0, 1),
+        }
+        for feature, (minimum, maximum) in bounded_features.items():
+            if feature in measured_sources and (
+                (df[feature] < minimum).any() or (df[feature] > maximum).any()
+            ):
+                raise ValueError(f"{feature} values must be between {minimum} and {maximum}")
+        if 'ploidy' in measured_sources and (df['ploidy'] <= 0).any():
+            raise ValueError("ploidy values must be greater than zero")
+        if 'AScore' in measured_sources and (df['AScore'] < 0).any():
+            raise ValueError("AScore values must be nonnegative")
+        if 'minor_cn' in measured_sources and (
+            (df['minor_cn'] < 0).any() or (df['minor_cn'] > df['segVal']).any()
+        ):
+            raise ValueError("minor_cn values must be between zero and segVal")
+        signature_sources = [f'CN{i}' for i in range(1, 20) if f'CN{i}' in measured_sources]
+        if signature_sources and (df[signature_sources] < 0).any().any():
+            raise ValueError("CN signature exposures must be nonnegative")
+
         # Ensure all features exist
         for col in feature_cols:
             if col not in feature_df.columns:
                 feature_df[col] = 0
-        
-        return feature_df[feature_cols].fillna(0).values.astype(np.float32), feature_cols
+
+        selected_features = feature_df[feature_cols]
+        if selected_features.isna().any().any():
+            raise ValueError("Selected model features contain missing values after feature preparation")
+        prepared_features = selected_features.apply(pd.to_numeric, errors='raise').to_numpy(dtype=float)
+        if not np.isfinite(prepared_features).all():
+            raise ValueError("Selected model features must contain finite numeric values")
+        return prepared_features.astype(np.float32), feature_cols
     
     def predict_proba(self, X, feature_names=None):
         """Predict probabilities"""
@@ -603,16 +726,18 @@ class UnifiedPredictor:
         """Predict binary labels"""
         if threshold is None:
             threshold = self.optimal_threshold
+        threshold = validate_prediction_threshold(threshold)
         
-        probs = self.predict_proba(X)
+        probs = np.asarray(self.predict_proba(X), dtype=np.float64)
         return (probs >= threshold).astype(int)
     
-    def run(self, input_data, output_path=None):
+    def run(self, input_data, output_path=None, threshold=None):
         """Run prediction pipeline
         
         Args:
             input_data: DataFrame or path to CSV file
             output_path: Optional path to save results
+            threshold: Optional probability threshold in [0, 1]
             
         Returns:
             DataFrame with predictions
@@ -620,19 +745,24 @@ class UnifiedPredictor:
         # Load data if path provided
         if isinstance(input_data, (str, Path)):
             logger.info(f"Loading data from {input_data}")
-            df = pd.read_csv(input_data)
+            df = pd.read_csv(input_data, dtype={"sample": str})
         else:
             df = input_data
         
         # Store original data
         original_df = df.copy()
+
+        effective_threshold = (
+            self.optimal_threshold if threshold is None else threshold
+        )
+        effective_threshold = validate_prediction_threshold(effective_threshold)
         
         # Prepare features
         X, feature_names = self.prepare_features(df)
         logger.info(f"Prepared features shape: {X.shape}")
         
         # Get probabilities
-        probs = self.predict_proba(X, feature_names=feature_names)
+        probs = np.asarray(self.predict_proba(X, feature_names=feature_names), dtype=np.float64)
         
         # Create results
         results = pd.DataFrame()
@@ -643,7 +773,7 @@ class UnifiedPredictor:
             results['gene_id'] = original_df['gene_id']
         
         results['prediction_prob'] = probs
-        results['prediction'] = (probs >= self.optimal_threshold).astype(int)
+        results['prediction'] = (probs >= effective_threshold).astype(int)
         
         # Sample-level classification
         if 'sample' in results.columns:
@@ -682,7 +812,7 @@ class UnifiedPredictor:
         return results
 
 
-def predict(model_path, input_path, output_dir, gpu=-1):
+def predict(model_path, input_path, output_dir, gpu=-1, threshold=None):
     """Run prediction using trained model"""
     predictor = UnifiedPredictor(model_path, gpu)
     
@@ -690,13 +820,13 @@ def predict(model_path, input_path, output_dir, gpu=-1):
     if isinstance(input_path, pd.DataFrame):
         df = input_path
     else:
-        df = pd.read_csv(input_path)
+        df = pd.read_csv(input_path, dtype={"sample": str})
     
     # Create output path
     output_path = Path(output_dir) / 'predictions.csv'
     
     # Run prediction
-    results = predictor.run(df, output_path)
+    results = predictor.run(df, output_path, threshold=threshold)
     
     return results
 

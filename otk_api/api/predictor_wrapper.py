@@ -13,7 +13,11 @@ import time
 import logging
 import traceback
 
-from otk.predict.predictor import Predictor
+from otk.predict.predictor import (
+    MEASURED_PREDICTION_COLUMNS,
+    Predictor,
+    validate_prediction_threshold,
+)
 from .config import DEFAULT_COLUMN_VALUES
 
 
@@ -53,13 +57,20 @@ logger.addHandler(file_handler)
 
 
 def fill_missing_columns(input_path: str, output_path: str) -> bool:
-    """Fill missing optional columns with default values"""
+    """Fill noncritical optional columns without fabricating measured features."""
     try:
-        df = pd.read_csv(input_path)
+        df = pd.read_csv(input_path, dtype={"sample": str})
         
         # Fill missing columns with default values
         for col, default_val in DEFAULT_COLUMN_VALUES.items():
             if col not in df.columns:
+                if col in MEASURED_PREDICTION_COLUMNS:
+                    logger.warning(
+                        "Leaving model-critical measured feature '%s' missing; prediction "
+                        "will reject inputs when the selected model requires it",
+                        col,
+                    )
+                    continue
                 df[col] = default_val
                 logger.info(f"Added missing column '{col}' with default value {default_val}")
         
@@ -73,10 +84,14 @@ def fill_missing_columns(input_path: str, output_path: str) -> bool:
         return False
 
 class PredictorWrapper:
-    def __init__(self, model_path: str, device_type: str = "cpu", gpu_id: Optional[int] = None):
+    def __init__(self, model_path: str, device_type: str = "cpu", gpu_id: Optional[int] = None,
+                 threshold: Optional[float] = None):
         self.model_path = model_path
         self.device_type = device_type
         self.gpu_id = gpu_id
+        self.threshold = (
+            None if threshold is None else validate_prediction_threshold(threshold)
+        )
         self.predictor = None
         self._init_predictor()
     
@@ -107,7 +122,7 @@ class PredictorWrapper:
             # Run prediction
             logger.debug("Calling predictor.run()...")
             output_file = Path(output_dir) / "predictions.csv"
-            results = self.predictor.run(input_path, output_file)
+            results = self.predictor.run(input_path, output_file, threshold=self.threshold)
             logger.debug(f"predictor.run() completed, results shape: {results.shape if hasattr(results, 'shape') else 'N/A'}")
             
             processing_time = time.time() - start_time
@@ -149,6 +164,7 @@ class PredictorWrapper:
             return {
                 "success": False,
                 "error": error_msg,
+                "error_type": type(e).__name__,
                 "error_trace": error_trace,
                 "stats": {"processing_time": processing_time},
             }
@@ -166,7 +182,9 @@ def _run_prediction_in_subprocess(
     model_path: str,
     device_type: str,
     gpu_id: Optional[int],
-) -> Optional[Dict[str, Any]]:
+    timeout: Optional[float] = None,
+    threshold: Optional[float] = None,
+) -> Dict[str, Any]:
     """Run a prediction job in a fresh interpreter, returning its result.
 
     The API server is long-lived: if it served an XGBoost model and then a torch
@@ -175,10 +193,7 @@ def _run_prediction_in_subprocess(
     Isolating every job in its own process guarantees a job only ever loads the
     single backend its model needs.
 
-    Returns ``None`` only when the worker could not be launched at all (for
-    example an unavailable interpreter), so the caller can fall back to
-    in-process execution. A worker that starts but crashes returns an error
-    result instead.
+    A worker that cannot start or exits unsuccessfully returns an error result.
     """
     import json
     import subprocess
@@ -198,6 +213,9 @@ def _run_prediction_in_subprocess(
     ]
     if gpu_id is not None:
         cmd.extend(["--gpu-id", str(gpu_id)])
+    if threshold is not None:
+        validated_threshold = validate_prediction_threshold(threshold)
+        cmd.extend(["--threshold", str(validated_threshold)])
 
     env = os.environ.copy()
     env.setdefault("OTK_MODELS_DIR", str(Path(model_path).parent.parent))
@@ -214,19 +232,17 @@ def _run_prediction_in_subprocess(
         from .config import JOB_TIMEOUT
     except Exception:
         JOB_TIMEOUT = 7200
+    effective_timeout = JOB_TIMEOUT if timeout is None else timeout
+    if effective_timeout <= 0:
+        raise ValueError("Prediction timeout must be greater than zero")
 
     logger.info(f"Running prediction job in subprocess: {' '.join(cmd)}")
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=JOB_TIMEOUT)
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, env=env, timeout=effective_timeout
+        )
     except OSError as exc:
         logger.warning(f"Could not launch prediction subprocess: {exc}")
-        try:
-            Path(result_file).unlink()
-        except OSError:
-            pass
-        return None
-    except subprocess.TimeoutExpired:
-        logger.error(f"Prediction subprocess for job {job_id} timed out after {JOB_TIMEOUT}s")
         try:
             Path(result_file).unlink()
         except OSError:
@@ -234,7 +250,20 @@ def _run_prediction_in_subprocess(
         return {
             "success": False,
             "job_id": job_id,
-            "error": f"Prediction timed out after {JOB_TIMEOUT}s",
+            "error": f"Could not start isolated prediction worker: {exc}",
+            "error_trace": traceback.format_exc(),
+        }
+    except subprocess.TimeoutExpired:
+        logger.error(f"Prediction subprocess for job {job_id} timed out after {effective_timeout}s")
+        try:
+            Path(result_file).unlink()
+        except OSError:
+            pass
+        return {
+            "success": False,
+            "job_id": job_id,
+            "error": f"Prediction timed out after {effective_timeout}s",
+            "error_type": "TimeoutError",
         }
 
     try:
@@ -269,7 +298,9 @@ def run_prediction_job(
     output_dir: str,
     model_path: str,
     device_type: str,
-    gpu_id: Optional[int]
+    gpu_id: Optional[int],
+    timeout: Optional[float] = None,
+    threshold: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Run prediction job and return results"""
     job_start_time = time.time()
@@ -282,80 +313,12 @@ def run_prediction_job(
     logger.info(f"Device: {device_type}, GPU: {gpu_id}")
     logger.info("=" * 60)
 
-    # Prefer an isolated subprocess: see _run_prediction_in_subprocess.
-    subprocess_result = _run_prediction_in_subprocess(
-        job_id, input_path, output_dir, model_path, device_type, gpu_id
+    result = _run_prediction_in_subprocess(
+        job_id, input_path, output_dir, model_path, device_type, gpu_id, timeout,
+        threshold=threshold,
     )
-    if subprocess_result is not None:
-        subprocess_result["total_time"] = time.time() - job_start_time
-        if subprocess_result.get("success"):
-            logger.info(f"Job {job_id} completed successfully in a subprocess")
-        return subprocess_result
-
-    logger.warning("Falling back to in-process prediction execution")
-
-    if device_type == "cuda":
-        torch = _torch()
-        logger.info(f"PyTorch version: {torch.__version__}")
-        logger.info(f"CUDA available: {torch.cuda.is_available()}")
-        if torch.cuda.is_available():
-            logger.info(f"CUDA version: {torch.version.cuda}")
-            logger.info(f"GPU count: {torch.cuda.device_count()}")
-    
-    try:
-        # Fill missing columns with default values before prediction
-        from .config import UPLOAD_DIR
-        processed_path = Path(UPLOAD_DIR) / f"{job_id}_processed.csv"
-        
-        logger.info("Step 1: Filling missing columns...")
-        if not fill_missing_columns(input_path, str(processed_path)):
-            logger.warning("Failed to fill missing columns, using original file")
-            processed_path = Path(input_path)
-        else:
-            logger.info(f"Missing columns filled, processed file: {processed_path}")
-        
-        logger.info("Step 2: Initializing predictor...")
-        wrapper = PredictorWrapper(model_path, device_type, gpu_id)
-        
-        logger.info("Step 3: Running prediction...")
-        result = wrapper.predict(str(processed_path), output_dir)
-        
-        logger.info("Step 4: Cleaning up...")
-        wrapper.cleanup()
-        
-        # Add job metadata
-        result["job_id"] = job_id
-        result["model_used"] = Path(model_path).parent.name
-        result["device_used"] = f"{device_type}:{gpu_id}" if gpu_id is not None else device_type
-        result["total_time"] = time.time() - job_start_time
-        
-        if result.get("success"):
-            logger.info("=" * 60)
-            logger.info(f"Job {job_id} completed successfully")
-            logger.info(f"Total time: {result['total_time']:.2f}s")
-            logger.info(f"Processing time: {result.get('stats', {}).get('processing_time', 'N/A')}s")
-            logger.info("=" * 60)
-        else:
-            logger.error("=" * 60)
-            logger.error(f"Job {job_id} failed: {result.get('error', 'Unknown error')}")
-            logger.error("=" * 60)
-        
-        return result
-        
-    except Exception as e:
-        error_msg = str(e)
-        error_trace = traceback.format_exc()
-        total_time = time.time() - job_start_time
-        
-        logger.error("=" * 60)
-        logger.error(f"Job {job_id} failed after {total_time:.2f}s: {error_msg}")
-        logger.error(f"Traceback:\n{error_trace}")
-        logger.error("=" * 60)
-        
-        return {
-            "success": False,
-            "job_id": job_id,
-            "error": error_msg,
-            "error_trace": error_trace,
-            "total_time": total_time,
-        }
+    result["total_time"] = time.time() - job_start_time
+    result.setdefault("job_id", job_id)
+    if result.get("success"):
+        logger.info(f"Job {job_id} completed successfully in a subprocess")
+    return result

@@ -32,7 +32,7 @@ CLI usage:
     $ otk api --port 8000  # Start prediction API server
 """
 
-__version__ = "1.0.2"
+__version__ = "1.2.0"
 __author__ = "Shixiang Wang"
 __email__ = "wangshx@csu.edu.cn"
 
@@ -41,6 +41,7 @@ import importlib
 from .data import get_data_splits, load_split
 from .models import BaseEcDNAModel, ModelTrainer
 from .predict import UnifiedPredictor, predict
+from .preprocessing import predict_input
 from .utils import RANDOM_SEED, set_random_seed
 
 # Model classes are resolved lazily (PEP 562). On macOS both torch and xgboost
@@ -91,6 +92,7 @@ __all__ = [
     # Predict
     "UnifiedPredictor",
     "predict",
+    "predict_input",
     # Utils
     "set_random_seed",
     "RANDOM_SEED",
