@@ -48,7 +48,6 @@ API_PORT = get_config_value("api.port", 8000, "API_PORT")
 API_DEBUG = get_config_value("api.debug", False, "API_DEBUG")
 API_TITLE = get_config_value("api.title", "OTK Prediction API")
 API_DESCRIPTION = get_config_value("api.description", "High-performance Scientific Computing API")
-API_VERSION = get_config_value("api.version", "1.0.0")
 
 # Upload Settings
 MAX_FILE_SIZE = get_config_value("upload.max_file_size", 100 * 1024 * 1024)
@@ -56,6 +55,8 @@ ALLOWED_EXTENSIONS = set(get_config_value("upload.allowed_extensions", [".csv"])
 UPLOAD_DIR = API_DIR / get_config_value("upload.upload_dir", "uploads")
 RESULTS_DIR = API_DIR / get_config_value("upload.results_dir", "results")
 LOGS_DIR = API_DIR / get_config_value("upload.logs_dir", "logs")
+_ascn_data_root = Path(get_config_value("ascn.data_root", "data", "OTK_ASCN_DATA_ROOT")).expanduser()
+ASCN_DATA_ROOT = (_ascn_data_root if _ascn_data_root.is_absolute() else API_DIR / _ascn_data_root).resolve()
 
 # Create directories
 UPLOAD_DIR.mkdir(exist_ok=True)
@@ -71,7 +72,7 @@ CELERY_BROKER_URL = REDIS_URL
 CELERY_RESULT_BACKEND = REDIS_URL
 
 # Model Settings
-DEFAULT_MODEL = get_config_value("models.default_model", "baseline_mlp")
+DEFAULT_MODEL = get_config_value("models.default_model", "xgb_new")
 # Only search in otk_api/models directory for released models
 MODEL_SEARCH_DIRS = get_config_value("models.search_dirs", [
     str(API_DIR / "models"),

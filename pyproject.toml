@@ -1,11 +1,12 @@
 [project]
 name = "otk-ecdna"
-version = "1.0.2"
+version = "1.2.0"
 description = "ecDNA Analysis Toolkit - Deep learning-based extrachromosomal DNA prediction"
 authors = [
     { name = "Shixiang Wang", email = "wangshx@csu.edu.cn" }
 ]
-license = { text = "Non-Commercial Academic License" }
+license = "LicenseRef-Academic-NonCommercial-Software"
+license-files = ["LICENSE"]
 readme = "README.md"
 requires-python = ">=3.9"
 keywords = ["ecDNA", "extrachromosomal DNA", "deep learning", "bioinformatics", "cancer"]
@@ -14,7 +15,6 @@ classifiers = [
     "Environment :: Console",
     "Intended Audience :: Science/Research",
     "Intended Audience :: Developers",
-    "License :: Free for non-commercial use",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.9",
@@ -53,6 +53,9 @@ dependencies = [
     "markdown>=3.5",
     # Download functionality
     "requests>=2.28",
+    # API runtime
+    "sqlalchemy>=2.0",
+    "psutil>=5.9",
 ]
 
 [project.optional-dependencies]
@@ -61,13 +64,13 @@ full = [
     "tabpfn>=2.0",  # TabPFN model
     "celery>=5.3",  # Async task processing
     "redis>=5.0",   # Celery backend
-    "sqlalchemy>=2.0",  # Database
-    "psutil>=5.9",  # Resource monitoring
 ]
 # Development dependencies
 dev = [
     "pytest>=7.0",
     "pytest-cov>=4.0",
+    "httpx>=0.27,<1; python_version < '3.11'",
+    "httpx2>=2.0; python_version >= '3.11'",
     "black>=23.0",
     "isort>=5.12",
     "flake8>=6.0",
@@ -91,53 +94,12 @@ Paper = "https://www.nature.com/articles/s41467-024-XXXX-X"
 otk = "otk.cli:cli"
 
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
+requires = ["setuptools>=77.0", "wheel"]
 build-backend = "setuptools.build_meta"
-
-[tool.setuptools]
-packages = ["otk", "otk.data", "otk.models", "otk.predict", "otk.utils", "otk_api", "otk_api.api"]
-package-dir = { "" = "src", "otk_api" = "otk_api" }
-
-[tool.setuptools.package-data]
-otk = [
-    "data/*.csv.gz",
-    "data/*.csv",
-    "data/*.json",
-]
-otk_api = [
-    "static/*.png",
-    "static/*.md",
-    "models/xgb_new/*.pkl",
-    "models/xgb_new/*.yml",
-    "models/xgb_new/*.csv",
-    "models/xgb_paper/*.pkl",
-    "models/xgb_paper/*.yml",
-    "models/xgb_paper/*.csv",
-    "models/xgb_tuned/*.pkl",
-    "models/xgb_tuned/*.yml",
-    "models/xgb_tuned/*.csv",
-    "models/baseline_mlp/*.pkl",
-    "models/baseline_mlp/*.yml",
-    "models/transformer/*.pkl",
-    "models/transformer/*.yml",
-    "models/deep_residual/*.pkl",
-    "models/deep_residual/*.yml",
-    "models/optimized_residual/*.pkl",
-    "models/optimized_residual/*.yml",
-    "models/dgit_super/*.pkl",
-    "models/dgit_super/*.yml",
-    "models/source_data/*.csv",
-    "models/tabpfn/config.yml",
-    "models/tabpfn/training_summary.yml",
-    "README.md",
-]
-
-[tool.setuptools.exclude-package-data]
-otk_api = ["*.pdf", "models/*.png", "models/*.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src"]
+pythonpath = ["src", "."]
 addopts = "-v --tb=short"
 
 [tool.black]

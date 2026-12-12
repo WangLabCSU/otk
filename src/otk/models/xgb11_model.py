@@ -18,7 +18,7 @@ from pathlib import Path
 import pickle
 import logging
 
-from .base_model import BaseEcDNAModel
+from .base_model import BaseEcDNAModel, find_optimal_threshold
 
 logger = logging.getLogger(__name__)
 
@@ -32,7 +32,7 @@ class XGB11Model(BaseEcDNAModel):
     """
     
     FEATURES = [
-        'total_cn', 'minor_cn', 'purity', 'ploidy', 'AScore',
+        'segVal', 'minor_cn', 'purity', 'ploidy', 'AScore',
         'pLOH', 'cna_burden', 'freq_Linear', 'freq_BFB', 'freq_Circular', 'freq_HR'
     ]
     
@@ -53,7 +53,7 @@ class XGB11Model(BaseEcDNAModel):
         """Prepare 11 features"""
         feature_df = pd.DataFrame()
         mapping = {
-            'total_cn': 'segVal', 'minor_cn': 'minor_cn', 'purity': 'purity',
+            'segVal': 'segVal', 'minor_cn': 'minor_cn', 'purity': 'purity',
             'ploidy': 'ploidy', 'AScore': 'AScore', 'pLOH': 'pLOH',
             'cna_burden': 'cna_burden', 'freq_Linear': 'freq_Linear',
             'freq_BFB': 'freq_BFB', 'freq_Circular': 'freq_Circular', 'freq_HR': 'freq_HR'
@@ -86,11 +86,7 @@ class XGB11Model(BaseEcDNAModel):
         return self
     
     def _find_optimal_threshold(self, y_true, y_prob):
-        from sklearn.metrics import precision_recall_curve
-        precision, recall, thresholds = precision_recall_curve(y_true, y_prob)
-        f1_scores = 2 * (precision * recall) / (precision + recall + 1e-10)
-        optimal_idx = np.argmax(f1_scores)
-        return thresholds[optimal_idx] if optimal_idx < len(thresholds) else 0.5
+        return find_optimal_threshold(y_true, y_prob)
     
     def predict_proba(self, X):
         if not self.is_fitted:
@@ -224,11 +220,7 @@ class XGBNewModel(BaseEcDNAModel):
         return self
     
     def _find_optimal_threshold(self, y_true, y_prob):
-        from sklearn.metrics import precision_recall_curve
-        precision, recall, thresholds = precision_recall_curve(y_true, y_prob)
-        f1_scores = 2 * (precision * recall) / (precision + recall + 1e-10)
-        optimal_idx = np.argmax(f1_scores)
-        return thresholds[optimal_idx] if optimal_idx < len(thresholds) else 0.5
+        return find_optimal_threshold(y_true, y_prob)
     
     def predict_proba(self, X):
         if not self.is_fitted:

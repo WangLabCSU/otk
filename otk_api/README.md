@@ -71,7 +71,7 @@ otk api
 ```json
 {
   "status": "healthy",
-  "version": "1.0.0",
+  "version": "1.2.0",
   "gpu_available": false,
   "gpu_count": 0,
   "cpu_count": 192,
@@ -114,7 +114,66 @@ otk api
 
 - Returns CSV file directly for immediate use in pipelines
 
-### 4. Get Task Status
+### 4. ASCN Directory Preprocessing and Prediction
+
+Four separate JSON endpoints accept an ASCAT, FACETS, or Sequenza **results
+directory on the API server**; they do not upload files from the client or
+accept URLs. The server process must be able to read the directory and any
+metadata file throughout the job. See the project README for the required
+file naming and pairing. Use the existing prediction endpoints for gene-level
+CSV input.
+
+| Endpoint | Operation | Response |
+|---|---|---|
+| `POST /api/v1/preprocess-predict` | Preprocess and predict | Async job JSON |
+| `POST /api/v1/preprocess-predict-sync` | Preprocess and predict | Prediction CSV |
+| `POST /api/v1/preprocess` | Preprocess only | Async job JSON |
+| `POST /api/v1/preprocess-sync` | Preprocess only | Preprocessed CSV |
+
+JSON fields:
+
+- `input_path` (required): ASCN result directory path on the server.
+- `gene_build` (optional): `hg19` or `hg38`; default `hg38`.
+- `extra_info` (optional): metadata CSV path on the server.
+- `overlap` (optional): minimum gene overlap from 0 to 1; default `1.0`.
+- `model` (optional, prediction endpoints only): available model name; if
+  omitted, `xgb_new` is used.
+- `timeout` (optional, prediction endpoints only): worker timeout in seconds,
+  from 1 to 86400; default 300. Synchronous requests return HTTP 504 when the
+  worker is terminated at this limit.
+
+Example, using a local service started with `otk api --base-path ""`:
+
+```bash
+curl --fail-with-body http://127.0.0.1:8000/api/v1/preprocess-predict \
+  -H 'Content-Type: application/json' \
+  -d '{"input_path":"/data/ascat_results","model":"xgb_new","gene_build":"hg19","extra_info":"/data/samples.csv","overlap":1.0}'
+```
+
+Save the returned `id`, then use the existing `GET /api/v1/jobs/{job_id}`
+and `GET /api/v1/jobs/{job_id}/download` endpoints to check status and
+download the result. Preprocessing errors are reported as failed jobs.
+To return a CSV directly, call the corresponding `-sync` endpoint:
+
+```bash
+curl --fail-with-body http://127.0.0.1:8000/api/v1/preprocess-sync \
+  -H 'Content-Type: application/json' \
+  -d '{"input_path":"/data/ascat_results","gene_build":"hg19"}' \
+  -o preprocessed.csv
+```
+
+Synchronous responses also include an `X-Job-ID` header for the existing
+status and download endpoints. Job cleanup removes generated results, not
+the input directory or metadata file.
+
+**Security:** `input_path` and `extra_info` must resolve inside the configured
+ASCN data root. The default root is `otk_api/data`; set `OTK_ASCN_DATA_ROOT` or
+`ascn.data_root` to the server's trusted input directory before starting the
+service. Paths outside that root return HTTP 403. The API does not provide
+authentication, so also restrict access to trusted users and avoid exposing
+the service directly to an untrusted network.
+
+### 5. Get Task Status
 
 **Endpoint**: `GET /api/v1/jobs/{job_id}`
 
@@ -128,7 +187,7 @@ otk api
 }
 ```
 
-### 5. Download Results
+### 6. Download Results
 
 **Endpoint**: `GET /api/v1/jobs/{job_id}/download`
 
@@ -136,7 +195,7 @@ otk api
 
 - Returns CSV file with prediction results
 
-### 6. Get Statistics
+### 7. Get Statistics
 
 **Endpoint**: `GET /api/v1/statistics`
 
@@ -168,27 +227,34 @@ However, for optimal prediction accuracy, we recommend including as many feature
 
 ### Recommended Columns
 
+The three minimal columns are sufficient to validate and queue a CSV, but not
+to guarantee a scientifically complete prediction. `xgb_new` requires measured
+`minor_cn`, `purity`, `ploidy`, `AScore`, `pLOH`, `cna_burden`, and `CN1`–`CN19`.
+If any required value is missing or null, prediction fails with a clear error
+instead of substituting a biological default. ASCN directory endpoints compute
+these fields before prediction.
+
 | Column         | Description                          | Required by API | Auto-fill Default |
 |----------------|--------------------------------------|-----------------|-------------------|
 | `sample`       | Sample ID                            | ✅ Yes          | -                 |
 | `gene_id`      | Gene identifier (e.g., ENSG00000284662) | ✅ Yes      | -                 |
 | `segVal`       | Gene total copy number               | ✅ Yes          | -                 |
-| `minor_cn`     | Minor copy number                    | ✅ Yes          | 0                 |
-| `purity`       | Tumor purity                         | ✅ Yes          | 0.8               |
-| `ploidy`       | Ploidy level                         | ✅ Yes          | 2.0               |
-| `AScore`       | A-score value                        | ✅ Yes          | 10.0              |
-| `pLOH`         | Loss of heterozygosity probability   | ✅ Yes          | 0.1               |
-| `cna_burden`   | Copy number alteration burden        | ✅ Yes          | 0.2               |
-| `CN1` to `CN19` | Chromosome copy number signatures   | ⚠️ Recommended  | 0.05 each         |
+| `minor_cn`     | Minor copy number                    | Required by models that use it | Not imputed |
+| `purity`       | Tumor purity                         | Required by models that use it | Not imputed |
+| `ploidy`       | Ploidy level                         | Required by models that use it | Not imputed |
+| `AScore`       | Aneuploidy score                     | Required by models that use it | Not imputed |
+| `pLOH`         | Proportion of autosomal genome with LOH | Required by models that use it | Not imputed |
+| `cna_burden`   | Fraction of called autosomal bases with non-neutral total CN | Required by models that use it | Not imputed |
+| `CN1` to `CN19` | Sigminer-compatible copy-number signature exposures | Required by models that use them | Not imputed |
 
 ### Optional Columns
 
 | Column           | Description                          | Auto-fill Behavior               |
 |------------------|--------------------------------------|----------------------------------|
 | `type`           | Cancer type (e.g., BRCA, LUAD)       | Auto-converts to `type_*` columns |
-| `age`            | Sample age                           | Filled with mean value            |
-| `gender`         | Gender (0/1 or Male/Female)          | Filled with 0                     |
-| `intersect_ratio`| Intersection ratio                   | Filled with 1.0                   |
+| `age`            | Sample age                           | Filled with 60 when model needs it |
+| `gender`         | Gender (0/1 or Male/Female)          | Filled with 0 when model needs it |
+| `intersect_ratio`| Intersection ratio                   | Filled with 1.0 only when model needs it |
 | `y`              | Ground truth label (for validation)  | Not used in prediction            |
 
 ### Auto-Generated Features
@@ -269,7 +335,7 @@ The prediction result CSV includes:
 | `prediction_prob`              | Probability of ecDNA occurrence      |
 | `prediction`                   | Binary prediction (0=no, 1=yes)      |
 | `sample_level_prediction_label` | Overall sample prediction label       |
-| `sample_level_prediction`      | Overall sample prediction (0/1)      |
+| `sample_level_prediction`      | Sample type code (0=nofocal, 1=noncircular, 2=circular) |
 
 ### Example Output
 
@@ -360,7 +426,8 @@ For questions or issues:
 
 ## 📄 License
 
-This project is licensed under the MIT License - see the LICENSE file for details.
+This project uses the Academic Non-Commercial Software License; see
+the project [LICENSE](../LICENSE) for details.
 
 ## 🤝 Contributing
 
@@ -369,6 +436,6 @@ Contributions are welcome! Please feel free to submit a Pull Request.
 ---
 
 **Last Updated**: April 25, 2026
-**Version**: 1.0.2
+**Version**: 1.2.0
 **PyPI**: https://pypi.org/project/otk-ecdna/
 **Maintainers**: Wang Lab @ CSU

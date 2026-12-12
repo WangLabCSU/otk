@@ -222,11 +222,7 @@ class BaselineMLPModel(BaseEcDNAModel):
         return self
     
     def _find_optimal_threshold(self, y_true, y_prob):
-        from sklearn.metrics import precision_recall_curve
-        precision, recall, thresholds = precision_recall_curve(y_true, y_prob)
-        f1_scores = 2 * (precision * recall) / (precision + recall + 1e-10)
-        optimal_idx = np.argmax(f1_scores)
-        return thresholds[optimal_idx] if optimal_idx < len(thresholds) else 0.5
+        return BaseEcDNAModel._find_optimal_threshold(y_true, y_prob)
     
     def predict_proba(self, X):
         if not self.is_fitted:
@@ -454,11 +450,7 @@ class TransformerEcDNAModel(BaseEcDNAModel):
         return self
     
     def _find_optimal_threshold(self, y_true, y_prob):
-        from sklearn.metrics import precision_recall_curve
-        precision, recall, thresholds = precision_recall_curve(y_true, y_prob)
-        f1_scores = 2 * (precision * recall) / (precision + recall + 1e-10)
-        optimal_idx = np.argmax(f1_scores)
-        return thresholds[optimal_idx] if optimal_idx < len(thresholds) else 0.5
+        return BaseEcDNAModel._find_optimal_threshold(y_true, y_prob)
     
     def predict_proba(self, X):
         if not self.is_fitted:
@@ -666,11 +658,7 @@ class DeepResidualModel(BaseEcDNAModel):
         return self
     
     def _find_optimal_threshold(self, y_true, y_prob):
-        from sklearn.metrics import precision_recall_curve
-        precision, recall, thresholds = precision_recall_curve(y_true, y_prob)
-        f1_scores = 2 * (precision * recall) / (precision + recall + 1e-10)
-        optimal_idx = np.argmax(f1_scores)
-        return thresholds[optimal_idx] if optimal_idx < len(thresholds) else 0.5
+        return BaseEcDNAModel._find_optimal_threshold(y_true, y_prob)
     
     def predict_proba(self, X):
         if not self.is_fitted:
@@ -815,11 +803,7 @@ class OptimizedResidualModel(BaseEcDNAModel):
         return self
     
     def _find_optimal_threshold(self, y_true, y_prob):
-        from sklearn.metrics import precision_recall_curve
-        precision, recall, thresholds = precision_recall_curve(y_true, y_prob)
-        f1_scores = 2 * (precision * recall) / (precision + recall + 1e-10)
-        optimal_idx = np.argmax(f1_scores)
-        return thresholds[optimal_idx] if optimal_idx < len(thresholds) else 0.5
+        return BaseEcDNAModel._find_optimal_threshold(y_true, y_prob)
     
     def predict_proba(self, X):
         if not self.is_fitted:
@@ -1081,11 +1065,7 @@ class DGITSuperModel(BaseEcDNAModel):
         return self
     
     def _find_optimal_threshold(self, y_true, y_prob):
-        from sklearn.metrics import precision_recall_curve
-        precision, recall, thresholds = precision_recall_curve(y_true, y_prob)
-        f1_scores = 2 * (precision * recall) / (precision + recall + 1e-10)
-        optimal_idx = np.argmax(f1_scores)
-        return thresholds[optimal_idx] if optimal_idx < len(thresholds) else 0.5
+        return BaseEcDNAModel._find_optimal_threshold(y_true, y_prob)
     
     def predict_proba(self, X):
         if not self.is_fitted:
@@ -1632,11 +1612,7 @@ class EnsembleSuperModel(BaseEcDNAModel):
         return self
     
     def _find_optimal_threshold(self, y_true, y_prob):
-        from sklearn.metrics import precision_recall_curve
-        precision, recall, thresholds = precision_recall_curve(y_true, y_prob)
-        f1_scores = 2 * (precision * recall) / (precision + recall + 1e-10)
-        optimal_idx = np.argmax(f1_scores)
-        return thresholds[optimal_idx] if optimal_idx < len(thresholds) else 0.5
+        return BaseEcDNAModel._find_optimal_threshold(y_true, y_prob)
     
     def predict_proba(self, X):
         self.model.eval()
@@ -1648,9 +1624,8 @@ class EnsembleSuperModel(BaseEcDNAModel):
         return probs
     
     def predict(self, X, threshold=None):
-        probs = self.predict_proba(X)
-        threshold = threshold or self.optimal_threshold or 0.5
-        return (probs >= threshold).astype(int)
+        threshold = self.optimal_threshold if threshold is None else threshold
+        return BaseEcDNAModel.predict(self, X, threshold)
     
     def save(self, path: str):
         torch.save({
@@ -1662,7 +1637,8 @@ class EnsembleSuperModel(BaseEcDNAModel):
     def load(self, path: str):
         checkpoint = torch.load(path, map_location=self.device)
         self.model.load_state_dict(checkpoint['model_state_dict'])
-        self.optimal_threshold = checkpoint.get('optimal_threshold', 0.5)
+        saved_threshold = checkpoint.get('optimal_threshold')
+        self.optimal_threshold = 0.5 if saved_threshold is None else float(saved_threshold)
         self.is_fitted = True
         return self
 
@@ -1892,11 +1868,7 @@ class HybridEnsembleModel(BaseEcDNAModel):
         return self
     
     def _find_optimal_threshold(self, y_true, y_prob):
-        from sklearn.metrics import precision_recall_curve
-        precision, recall, thresholds = precision_recall_curve(y_true, y_prob)
-        f1_scores = 2 * (precision * recall) / (precision + recall + 1e-10)
-        optimal_idx = np.argmax(f1_scores)
-        return thresholds[optimal_idx] if optimal_idx < len(thresholds) else 0.5
+        return BaseEcDNAModel._find_optimal_threshold(y_true, y_prob)
     
     def predict_proba(self, X):
         self.model.eval()
@@ -1913,9 +1885,8 @@ class HybridEnsembleModel(BaseEcDNAModel):
         return probs
     
     def predict(self, X, threshold=None):
-        probs = self.predict_proba(X)
-        threshold = threshold or self.optimal_threshold or 0.5
-        return (probs >= threshold).astype(int)
+        threshold = self.optimal_threshold if threshold is None else threshold
+        return BaseEcDNAModel.predict(self, X, threshold)
     
     def save(self, path: str):
         import joblib
@@ -1930,7 +1901,8 @@ class HybridEnsembleModel(BaseEcDNAModel):
         import joblib
         checkpoint = torch.load(path, map_location=self.device)
         self.model.load_state_dict(checkpoint['model_state_dict'])
-        self.optimal_threshold = checkpoint.get('optimal_threshold', 0.5)
+        saved_threshold = checkpoint.get('optimal_threshold')
+        self.optimal_threshold = 0.5 if saved_threshold is None else float(saved_threshold)
         self.xgb_model = joblib.load(path.replace('.pkl', '_xgb.pkl'))
         self.is_fitted = True
         return self

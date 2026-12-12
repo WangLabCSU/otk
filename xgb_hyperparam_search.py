@@ -21,11 +21,14 @@ import time
 import numpy as np
 import pandas as pd
 import xgboost as xgb
-from sklearn.metrics import precision_recall_curve, auc
+from sklearn.metrics import (
+    auc, f1_score, precision_recall_curve, precision_score, recall_score, roc_auc_score,
+)
 
 sys.path.insert(0, str(Path(__file__).parent / 'src'))
 
 from otk.data.data_split import load_split
+from otk.models.base_model import find_optimal_threshold
 
 logging.basicConfig(
     level=logging.INFO,
@@ -150,10 +153,7 @@ def train_and_evaluate(
     y_prob = model.predict(dval)
     auprc = calculate_auprc(y_val.values, y_prob)
     
-    precision, recall, thresholds = precision_recall_curve(y_val.values, y_prob)
-    f1_scores = 2 * (precision * recall) / (precision + recall + 1e-10)
-    optimal_idx = np.argmax(f1_scores)
-    optimal_threshold = thresholds[optimal_idx] if optimal_idx < len(thresholds) else 0.5
+    optimal_threshold = find_optimal_threshold(y_val.values, y_prob)
     
     return auprc, model, optimal_threshold, model.best_iteration
 
@@ -199,6 +199,30 @@ def objective(trial, X_train, y_train, X_val, y_val, device: str, train_samples,
         return 0.0
 
 
+def fit_final_model(params, X_train, y_train, X_val, y_val, device):
+    """Fit the release candidate without accessing the held-out test split."""
+    final_params = params.copy()
+    final_params['device'] = device
+    final_params['tree_method'] = 'hist'
+    final_params['nthread'] = 1
+    dtrain = xgb.DMatrix(X_train, label=y_train)
+    dval = xgb.DMatrix(X_val, label=y_val)
+    final_model = xgb.train(
+        final_params,
+        dtrain,
+        num_boost_round=10000,
+        evals=[(dtrain, 'train'), (dval, 'val')],
+        early_stopping_rounds=50,
+        verbose_eval=False
+    )
+    best_iteration = final_model.best_iteration
+    final_model = final_model[:best_iteration + 1]
+    final_model.best_iteration = best_iteration
+    val_probs = np.asarray(final_model.predict(dval), dtype=np.float64)
+    optimal_threshold = find_optimal_threshold(y_val.values, val_probs)
+    return final_model, val_probs, optimal_threshold
+
+
 def run_hyperparameter_search(
     n_trials: int = 100,
     study_name: str = "xgb_hyperparam_search",
@@ -235,13 +259,10 @@ def run_hyperparameter_search(
     X_val = prepare_features(val_df)
     y_val = val_df['y']
     val_samples = val_df['sample']
-    X_test = prepare_features(test_df)
-    y_test = test_df['y']
-    test_samples = test_df['sample']
     
-    logger.info(f"Train: {len(X_train)}, Val: {len(X_val)}, Test: {len(X_test)}")
+    logger.info(f"Train: {len(X_train)}, Val: {len(X_val)}")
     logger.info(f"Features: {X_train.shape[1]}")
-    logger.info(f"Unique samples - Train: {train_samples.nunique()}, Val: {val_samples.nunique()}, Test: {test_samples.nunique()}")
+    logger.info(f"Unique samples - Train: {train_samples.nunique()}, Val: {val_samples.nunique()}")
     
     if storage_path is None:
         storage_path = f"sqlite:///logs/{study_name}.db"
@@ -284,39 +305,14 @@ def run_hyperparameter_search(
     for key, value in study.best_params.items():
         logger.info(f"  {key}: {value}")
     
-    logger.info("\nTraining final model with best parameters on full training data...")
+    logger.info("\nTraining final model on the training split; test remains untouched...")
     best_params = get_param_space(study.best_trial)
-    best_params['device'] = device
-    
-    X_full = pd.concat([X_train, X_val], ignore_index=True)
-    y_full = pd.concat([y_train, y_val], ignore_index=True)
-    
-    dtrain_full = xgb.DMatrix(X_full, label=y_full)
-    dtest = xgb.DMatrix(X_test, label=y_test)
-    
-    best_params_final = best_params.copy()
-    best_params_final.pop('device', None)
-    best_params_final['tree_method'] = 'hist'
-    best_params_final['nthread'] = 1
-    
-    final_model = xgb.train(
-        best_params_final,
-        dtrain_full,
-        num_boost_round=1000,
-        evals=[(dtrain_full, 'train'), (dtest, 'test')],
-        early_stopping_rounds=50,
-        verbose_eval=False
+    final_model, val_probs, optimal_threshold = fit_final_model(
+        best_params, X_train, y_train, X_val, y_val, device
     )
-    
-    test_probs = final_model.predict(dtest)
-    test_auprc = calculate_auprc(y_test.values, test_probs)
-    
-    precision, recall, thresholds = precision_recall_curve(y_test.values, test_probs)
-    f1_scores = 2 * (precision * recall) / (precision + recall + 1e-10)
-    optimal_idx = np.argmax(f1_scores)
-    optimal_threshold = thresholds[optimal_idx] if optimal_idx < len(thresholds) else 0.5
-    
-    logger.info(f"Test auPRC: {test_auprc:.4f}")
+    val_auprc = calculate_auprc(y_val.values, val_probs)
+
+    logger.info(f"Validation auPRC: {val_auprc:.4f}; threshold: {optimal_threshold:.6f}")
     
     output_path = Path(output_dir)
     output_path.mkdir(parents=True, exist_ok=True)
@@ -338,10 +334,11 @@ def run_hyperparameter_search(
         'n_trials': len(study.trials),
         'best_value': float(study.best_value),
         'best_params': study.best_params,
-        'test_auprc': float(test_auprc),
+        'val_auprc': float(val_auprc),
         'optimal_threshold': float(optimal_threshold),
         'best_iteration': int(final_model.best_iteration),
-        'elapsed_seconds': elapsed
+        'elapsed_seconds': elapsed,
+        'threshold_selection': 'validation F1 maximum; test never used for selection'
     }
     
     results_file = output_path / 'hyperparam_results.json'
@@ -350,23 +347,22 @@ def run_hyperparameter_search(
     logger.info(f"Results saved to {results_file}")
     
     import yaml
-    from sklearn.metrics import roc_auc_score, f1_score, precision_score, recall_score
-    
-    test_pred = (test_probs >= optimal_threshold).astype(int)
-    
-    gene_test_metrics = {
-        'auPRC': float(test_auprc),
-        'AUC': float(roc_auc_score(y_test, test_probs)),
-        'Precision': float(precision_score(y_test, test_pred, zero_division=0)),
-        'Recall': float(recall_score(y_test, test_pred, zero_division=0)),
-        'F1': float(f1_score(y_test, test_pred, zero_division=0)),
+
+    val_pred = (val_probs >= optimal_threshold).astype(int)
+
+    gene_val_metrics = {
+        'auPRC': float(val_auprc),
+        'AUC': float(roc_auc_score(y_val, val_probs)),
+        'Precision': float(precision_score(y_val, val_pred, zero_division=0)),
+        'Recall': float(recall_score(y_val, val_pred, zero_division=0)),
+        'F1': float(f1_score(y_val, val_pred, zero_division=0)),
         'threshold': float(optimal_threshold)
     }
     
     results_df = pd.DataFrame({
-        'sample': test_df['sample'],
-        'y': y_test,
-        'prob': test_probs
+        'sample': val_df['sample'],
+        'y': y_val,
+        'prob': val_probs
     })
     
     sample_agg = results_df.groupby('sample').agg({
@@ -389,7 +385,7 @@ def run_hyperparameter_search(
     sample_rec = tp / (tp + fn) if (tp + fn) > 0 else 0.0
     sample_f1 = 2 * sample_prec * sample_rec / (sample_prec + sample_rec) if (sample_prec + sample_rec) > 0 else 0.0
     
-    sample_test_metrics = {
+    sample_val_metrics = {
         'auPRC': float(sample_auprc),
         'AUC': float(roc_auc_score(sample_y_true, sample_y_prob)),
         'Precision': float(sample_prec),
@@ -408,8 +404,10 @@ def run_hyperparameter_search(
             'search_time_seconds': elapsed
         },
         'best_params': study.best_params,
-        'gene_level': {'test': gene_test_metrics},
-        'sample_level': {'test': sample_test_metrics}
+        'optimal_threshold': float(optimal_threshold),
+        'threshold_selection': 'validation F1 maximum; test never used for selection',
+        'gene_level': {'val': gene_val_metrics},
+        'sample_level': {'val': sample_val_metrics}
     }
     
     summary_file = output_path / 'training_summary.yml'
@@ -417,7 +415,7 @@ def run_hyperparameter_search(
         yaml.dump(training_summary, f, default_flow_style=False)
     logger.info(f"Training summary saved to {summary_file}")
     
-    importance = best_model.get_score(importance_type='gain')
+    importance = final_model.get_score(importance_type='gain')
     importance_df = pd.DataFrame([
         {'feature': k, 'importance': v} for k, v in importance.items()
     ]).sort_values('importance', ascending=False)
@@ -433,11 +431,12 @@ def run_hyperparameter_search(
     logger.info("\n" + "="*60)
     logger.info("FINAL RESULTS")
     logger.info("="*60)
-    logger.info(f"Best validation auPRC: {study.best_value:.4f}")
-    logger.info(f"Test gene-level auPRC: {test_auprc:.4f}")
-    logger.info(f"Test sample-level auPRC: {sample_auprc:.4f}")
+    logger.info(f"Best cross-validation auPRC: {study.best_value:.4f}")
+    logger.info(f"Validation gene-level auPRC: {val_auprc:.4f}")
+    logger.info(f"Validation sample-level auPRC: {sample_auprc:.4f}")
     logger.info(f"Optimal threshold: {optimal_threshold:.4f}")
-    logger.info(f"Best iteration: {best_iteration}")
+    logger.info(f"Best iteration: {final_model.best_iteration}")
+    logger.info("Run scripts/evaluate_models.py once for the final held-out test evaluation.")
     
     return results
 

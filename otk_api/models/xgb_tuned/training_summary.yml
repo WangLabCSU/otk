@@ -102,3 +102,6 @@ sample_level:
     positive_samples: 29
     predicted_positive: 29
     total_samples: 38
+test_metrics_valid: false
+evaluation_warning: Historical model training or selection accessed the held-out test
+  split; reported test metrics are contaminated and cannot support release acceptance.

@@ -203,13 +203,38 @@ class ResourceManager:
                 _torch().cuda.empty_cache()
     
     def get_system_stats(self) -> Dict:
-        """Get current system statistics"""
+        """Get CPU, memory, and GPU stats without importing torch into the API process."""
         cpu_percent = psutil.cpu_percent(interval=0.1)
         memory = psutil.virtual_memory()
+        gpu_devices = []
+        gpu_probe_error = None
+        try:
+            import shutil
+            import subprocess
 
-        # Prediction jobs run in subprocesses, so xgboost is never loaded in the
-        # server process and importing torch here cannot mix OpenMP runtimes.
-        torch = _torch()
+            executable = shutil.which("nvidia-smi")
+            if executable:
+                probe = subprocess.run(
+                    [executable, "--query-gpu=index,name,memory.total,memory.used",
+                     "--format=csv,noheader,nounits"],
+                    capture_output=True, text=True, timeout=2, check=False,
+                )
+                if probe.returncode == 0:
+                    for line in probe.stdout.splitlines():
+                        fields = [field.strip() for field in line.split(",")]
+                        if len(fields) != 4:
+                            continue
+                        gpu_devices.append({
+                            "id": int(fields[0]), "name": fields[1],
+                            "total_memory_gb": float(fields[2]) / 1024,
+                            "allocated_memory_gb": float(fields[3]) / 1024,
+                            "active_jobs": self.gpu_usage.get(int(fields[0]), {}).get("active_jobs", 0),
+                        })
+                else:
+                    gpu_probe_error = probe.stderr.strip()
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            gpu_probe_error = str(exc)
+        gpu_available = bool(gpu_devices)
 
         stats = {
             "cpu": {
@@ -223,9 +248,10 @@ class ResourceManager:
                 "percent": memory.percent,
             },
             "gpu": {
-                "available": torch.cuda.is_available(),
-                "count": torch.cuda.device_count() if torch.cuda.is_available() else 0,
-                "devices": [],
+                "available": gpu_available,
+                "count": len(gpu_devices),
+                "devices": gpu_devices,
+                "probe_error": gpu_probe_error,
             },
             "models": {
                 "available": list(self.available_models.keys()),
@@ -234,27 +260,6 @@ class ResourceManager:
             },
         }
 
-        if torch.cuda.is_available():
-            for i in range(torch.cuda.device_count()):
-                try:
-                    props = torch.cuda.get_device_properties(i)
-                    allocated = torch.cuda.memory_allocated(i)
-                    reserved = torch.cuda.memory_reserved(i)
-                    
-                    stats["gpu"]["devices"].append({
-                        "id": i,
-                        "name": props.name,
-                        "total_memory_gb": props.total_memory / (1024**3),
-                        "allocated_memory_gb": allocated / (1024**3),
-                        "reserved_memory_gb": reserved / (1024**3),
-                        "active_jobs": self.gpu_usage.get(i, {}).get("active_jobs", 0),
-                    })
-                except Exception as e:
-                    stats["gpu"]["devices"].append({
-                        "id": i,
-                        "error": str(e),
-                    })
-        
         return stats
 
 # Global resource manager instance
