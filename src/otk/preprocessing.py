@@ -2,10 +2,11 @@
 
 from pathlib import Path
 from typing import Optional, Union
+import warnings
 
 import pandas as pd
 
-from otk_preprocess.workflow import run_preprocessing_workflow
+from otk_preprocess.workflow import _preprocess_with_unmatched
 
 
 def predict_input(
@@ -37,7 +38,7 @@ def predict_input(
     if model_file is None:
         raise FileNotFoundError(f"Model '{model}' not found in {model_dir}")
 
-    data = run_preprocessing_workflow(input_data, gene_build, extra_info, overlap)
+    data, unmatched = _preprocess_with_unmatched(input_data, gene_build, extra_info, overlap)
     if data.empty:
         raise ValueError("Preprocessing produced no gene-level records for prediction")
     predictor = UnifiedPredictor(str(model_file), gpu=gpu)
@@ -48,4 +49,22 @@ def predict_input(
     output_file = Path(output_path) if output_path is not None else None
     if output_file is not None and not output_file.suffix:
         output_file = output_file / "predictions.csv"
-    return predictor.run(data, output_file, threshold=threshold)
+    results = predictor.run(data, output_file, threshold=threshold)
+    report_path = (
+        output_file.with_name(f"{output_file.stem}.unmatched_samples.csv")
+        if output_file is not None else None
+    )
+    if unmatched:
+        message = f"{len(unmatched)} input samples produced no gene-level records"
+        if report_path is not None:
+            pd.DataFrame({"sample": unmatched, "status": "no_gene_records"}).to_csv(
+                report_path, index=False
+            )
+            message += f"; see {report_path}"
+        warnings.warn(message, stacklevel=2)
+    elif report_path is not None and report_path.exists():
+        warnings.warn(
+            f"No samples were unmatched in this run; existing report was not updated: {report_path}",
+            stacklevel=2,
+        )
+    return results

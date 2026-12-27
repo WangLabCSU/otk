@@ -69,6 +69,51 @@ MEASURED_PREDICTION_COLUMNS = frozenset({
     *(f'CN{i}' for i in range(1, 20)),
 })
 
+SAMPLE_LEVEL_COLUMNS = (
+    'purity', 'ploidy', 'AScore', 'pLOH', 'cna_burden',
+    *(f'CN{i}' for i in range(1, 20)), 'age', 'gender', 'type',
+)
+NUMERIC_INPUT_COLUMNS = (
+    'segVal', 'total_cn', *MEASURED_PREDICTION_COLUMNS,
+    'age', 'gender', 'freq_Linear', 'freq_BFB', 'freq_Circular', 'freq_HR',
+)
+
+
+def _normalize_prediction_numbers(df):
+    """Convert supplied numeric inputs before feature engineering and classification."""
+    data = df.copy()
+    columns = set(NUMERIC_INPUT_COLUMNS) | {
+        column for column in data.columns if column.startswith('type_')
+    }
+    for column in sorted(columns.intersection(data.columns)):
+        try:
+            numeric = pd.to_numeric(data[column], errors='raise')
+        except (ValueError, TypeError) as exc:
+            raise ValueError(f"{column} must contain finite numeric values: {exc}") from exc
+        invalid = (numeric.notna() & ~np.isfinite(numeric)).fillna(False)
+        if invalid.any():
+            examples = data.loc[invalid, column].astype(str).drop_duplicates().head(5).tolist()
+            raise ValueError(f"{column} must contain finite numeric values; invalid values: {examples}")
+        data[column] = numeric
+    return data
+
+
+def _validate_sample_features(df):
+    """Reject inconsistent sample-level values across gene records."""
+    columns = [column for column in SAMPLE_LEVEL_COLUMNS if column in df.columns]
+    columns.extend(column for column in df.columns if column.startswith('type_'))
+    if not columns:
+        return
+    counts = df.groupby('sample', sort=False)[columns].nunique(dropna=False)
+    conflicts = counts.gt(1).stack()
+    conflicts = conflicts[conflicts]
+    if not conflicts.empty:
+        sample, column = conflicts.index[0]
+        values = df.loc[df['sample'] == sample, column].drop_duplicates().head(5).tolist()
+        raise ValueError(
+            f"Sample-level feature {column} is inconsistent for sample {sample!r}: {values!r}"
+        )
+
 # Large models that may need downloading from GitHub Release
 LARGE_MODEL_NAMES = ['tabpfn']
 
@@ -482,6 +527,9 @@ class UnifiedPredictor:
                 f"duplicate examples: {examples}"
             )
 
+        df = _normalize_prediction_numbers(df)
+        _validate_sample_features(df)
+
         # Handle total_cn -> segVal conversion (for xgb_paper compatibility)
         if 'total_cn' in df.columns and 'segVal' not in df.columns:
             df = df.copy()
@@ -750,7 +798,9 @@ class UnifiedPredictor:
             df = input_data
         
         # Store original data
-        original_df = df.copy()
+        original_df = _normalize_prediction_numbers(df)
+        if 'total_cn' in original_df.columns and 'segVal' not in original_df.columns:
+            original_df['segVal'] = original_df['total_cn']
 
         effective_threshold = (
             self.optimal_threshold if threshold is None else threshold
@@ -758,7 +808,7 @@ class UnifiedPredictor:
         effective_threshold = validate_prediction_threshold(effective_threshold)
         
         # Prepare features
-        X, feature_names = self.prepare_features(df)
+        X, feature_names = self.prepare_features(original_df)
         logger.info(f"Prepared features shape: {X.shape}")
         
         # Get probabilities

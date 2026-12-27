@@ -6,7 +6,6 @@ from typing import List, Union
 
 import pandas as pd
 
-
 FileCollection = List[Path]
 
 SEGMENTS_SUFFIX = "_segments.txt"
@@ -54,7 +53,7 @@ def read_sequenza_results(file_paths: Union[FileCollection, List[str]]) -> Seque
 
 	Each ``*_segments.txt`` file must have a same-directory
 	``*_alternative_solutions.txt`` partner. The segment table contributes
-	copy-number regions; the first row and first two columns of the partner
+	copy-number regions; the first row's cellularity and ploidy columns
 	provide the Sequenza-selected purity and ploidy values, matching GCAP's
 	``read_copynumber_seqz_cn`` and ``read_copynumber_seqz_pp`` behavior.
 	"""
@@ -89,7 +88,8 @@ def read_sequenza_results(file_paths: Union[FileCollection, List[str]]) -> Seque
 		segment_tables.append(segments)
 
 		alternatives = pd.read_csv(alternative_path, sep="\t")
-		if alternatives.empty or alternatives.shape[1] < 2:
+		_require_columns(alternatives, ("cellularity", "ploidy"), alternative_path)
+		if alternatives.empty:
 			raise ValueError(
 				"Sequenza alternative-solutions file must contain at least one row "
 				f"and two columns: {alternative_path}"
@@ -98,8 +98,8 @@ def read_sequenza_results(file_paths: Union[FileCollection, List[str]]) -> Seque
 			pd.DataFrame(
 				{
 					"sample": [sample_id],
-					"purity": [alternatives.iloc[0, 0]],
-					"ploidy": [alternatives.iloc[0, 1]],
+					"purity": [alternatives["cellularity"].iloc[0]],
+					"ploidy": [alternatives["ploidy"].iloc[0]],
 				}
 			)
 		)
