@@ -7,7 +7,6 @@ import warnings
 
 import pandas as pd
 
-
 FileCollection = List[Path]
 
 SEGMENTS_SUFFIX = "_facets_segments.csv"

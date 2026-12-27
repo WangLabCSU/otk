@@ -6,7 +6,6 @@ from typing import List, Union
 
 import pandas as pd
 
-
 FileCollection = List[Path]
 
 SEGMENTS_SUFFIX = "_ascat_segments.csv"

@@ -7,6 +7,7 @@ Gene-level CSV/TSV inputs pass through to OTK; segment inputs are annotated.
 
 from pathlib import Path
 from typing import List, Optional, Tuple, Union
+import warnings
 
 import pandas as pd
 
@@ -104,11 +105,26 @@ def run_preprocessing_workflow(
     overlap: float = 1.0,
 ) -> pd.DataFrame:
     """Prepare gene-level OTK input from a DataFrame, csv_file, or results directory."""
+    data, unmatched = _preprocess_with_unmatched(input_data, gene_build, extra_info, overlap)
+    if unmatched and not data.empty:
+        warnings.warn(
+            f"{len(unmatched)} input samples produced no gene-level records",
+            stacklevel=2,
+        )
+    return data
+
+
+def _preprocess_with_unmatched(
+    input_data: InputData,
+    gene_build: str,
+    extra_info: Optional[Union[pd.DataFrame, str, Path]],
+    overlap: float,
+) -> Tuple[pd.DataFrame, List[str]]:
     input_type, loaded_data = load_input_data(input_data)
 
     if input_type in ("dataframe", "generic"):
         if extra_info is None:
-            return loaded_data
+            return loaded_data, []
         if isinstance(extra_info, (str, Path)):
             if not Path(extra_info).exists():
                 raise FileNotFoundError(f"Extra info file path does not exist: {extra_info}")
@@ -120,7 +136,7 @@ def run_preprocessing_workflow(
                 "extra_info cannot contain type or type_* columns when input is a DataFrame or file"
             )
         sample_features = loaded_data.loc[:, ["sample"]].drop_duplicates()
-        return merge_sample_and_region_features(loaded_data, sample_features, extra_info)
+        return merge_sample_and_region_features(loaded_data, sample_features, extra_info), []
     elif input_type == "ascat":
         copy_number_data = read_ascat_results(loaded_data)
         feature_tables = extract_features_from_ascat(copy_number_data)
@@ -136,9 +152,12 @@ def run_preprocessing_workflow(
     feature_tables.sample_features = calculate_sample_features(
         feature_tables.region_features, feature_tables.sample_features, gene_build
     )
-    return annotate_genes(
+    data = annotate_genes(
         feature_tables,
         gene_build=gene_build,
         extra_info=extra_info,
         overlap=overlap,
     )
+    input_samples = set(feature_tables.sample_features["sample"].astype(str))
+    output_samples = set(data["sample"].astype(str))
+    return data, sorted(input_samples - output_samples)

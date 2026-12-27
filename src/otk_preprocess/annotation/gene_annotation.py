@@ -7,6 +7,8 @@ import warnings
 import numpy as np
 import pandas as pd
 
+from ..readers.sample_features import normalize_chromosomes
+
 
 GENOME_BUILDS = ("hg19", "hg38")
 FREQUENCY_COLUMNS = ("freq_Linear", "freq_BFB", "freq_Circular", "freq_HR")
@@ -25,18 +27,6 @@ def _feature_tables_parts(feature_tables: Any) -> Tuple[pd.DataFrame, pd.DataFra
 		samples = getattr(feature_tables, "sample_features", None)
 
 	return regions.copy(), samples.copy()
-
-
-def _normalize_chromosomes(chromosomes: pd.Series, source: str) -> pd.Series:
-	"""Use the same chr-prefixed chromosome convention for inputs and references."""
-	if chromosomes.isna().any():
-		raise ValueError(f"{source} contains missing chromosome values")
-
-	values = chromosomes.astype(str).str.strip()
-	if values.eq("").any():
-		raise ValueError(f"{source} contains empty chromosome values")
-	values = values.str.replace(r"\.0$", "", regex=True)
-	return values.map(lambda value: value if value.lower().startswith("chr") else f"chr{value}")
 
 
 def _load_reference_tables(gene_build: str) -> Tuple[pd.DataFrame, pd.DataFrame]:
@@ -61,7 +51,7 @@ def _load_reference_tables(gene_build: str) -> Tuple[pd.DataFrame, pd.DataFrame]
 			f"Gene reference is missing columns: {', '.join(sorted(missing_gene_columns))}"
 		)
 	genes = genes.loc[:, ["chrom", "start", "end", "gene_id"]].copy()
-	genes["chrom"] = _normalize_chromosomes(genes["chrom"], "Gene reference")
+	genes["chrom"] = normalize_chromosomes(genes["chrom"], "Gene reference")
 	for column in ("start", "end"):
 		genes[column] = pd.to_numeric(genes[column], errors="raise")
 	if genes["gene_id"].isna().any() or (genes["start"] > genes["end"]).any():
@@ -105,7 +95,7 @@ def _collapse_regions_to_genes(
 	if regions["sample"].isna().any():
 		raise ValueError("Region features contain missing sample identifiers")
 	regions["sample"] = regions["sample"].astype(str)
-	regions["chromosome"] = _normalize_chromosomes(regions["chromosome"], "Region features")
+	regions["chromosome"] = normalize_chromosomes(regions["chromosome"], "Region features")
 	for column in ("start", "end", "segVal", "minor_cn"):
 		regions[column] = pd.to_numeric(regions[column], errors="raise")
 	if (regions["start"] > regions["end"]).any():
@@ -179,16 +169,21 @@ def _prepare_extra_info(extra_info: Optional[Union[pd.DataFrame, str, Path]]) ->
 	if not isinstance(extra_info, pd.DataFrame):
 		raise TypeError("extra_info must be a pandas DataFrame, CSV path, or None")
 
+	if "sample" not in extra_info:
+		raise ValueError("extra_info must contain a 'sample' column when extra_info is provided")
+	missing_samples = extra_info["sample"].isna() | extra_info["sample"].astype("string").str.strip().eq("").fillna(False)
+	if missing_samples.any():
+		warnings.warn(
+			f"extra_info has {int(missing_samples.sum())} rows with missing sample identifiers; skipping those rows",
+			stacklevel=2,
+		)
+		extra_info = extra_info.loc[~missing_samples].copy()
+
 	optional_columns = [column for column in ("age", "gender", "type") if column in extra_info]
 	optional_columns.extend(column for column in extra_info.columns if column.startswith("type_"))
 	if not optional_columns:
 		return None
-	if "sample" not in extra_info:
-		raise ValueError("extra_info must contain a 'sample' column when extra_info is provided")
-
 	prepared = extra_info.loc[:, ["sample", *optional_columns]].copy()
-	if prepared["sample"].isna().any():
-		raise ValueError("extra_info contains missing sample identifiers")
 	prepared["sample"] = prepared["sample"].astype(str)
 	if prepared["sample"].duplicated().any():
 		raise ValueError("extra_info must contain at most one row per sample")

@@ -6,12 +6,23 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import minimize
 
-
 REFERENCE_DATA_DIR = Path(__file__).resolve().parent / "reference_data"
 GENOME_BUILDS = ("hg19", "hg38")
 SIGNATURE_COLUMNS = [f"CN{index}" for index in range(1, 20)]
 CN48_LOH_MIN_LENGTH = 10_000
 CN_SIGNATURE_KKT_TOLERANCE = 1e-7
+
+
+def normalize_chromosomes(chromosomes: pd.Series, source: str) -> pd.Series:
+	"""Normalize supported chromosome spellings to the chr1/chrX convention."""
+	if chromosomes.isna().any():
+		raise ValueError(f"{source} contains missing chromosome values")
+	values = chromosomes.astype(str).str.strip()
+	if values.eq("").any():
+		raise ValueError(f"{source} contains empty chromosome values")
+	values = values.str.replace(r"\.0$", "", regex=True)
+	values = values.str.replace(r"^chr", "", case=False, regex=True).str.upper()
+	return "chr" + values.replace({"23": "X", "24": "Y"})
 
 
 def _fit_cn_signatures(counts: np.ndarray, matrix: np.ndarray) -> np.ndarray:
@@ -70,10 +81,7 @@ def _normalize_segments(region_features: pd.DataFrame, gene_build: str) -> pd.Da
 	if segments["sample"].isna().any() or segments["chromosome"].isna().any():
 		raise ValueError("Segments must have nonmissing sample and chromosome identifiers")
 	segments["sample"] = segments["sample"].astype(str)
-	chromosomes = segments["chromosome"].astype(str).str.strip().str.replace(r"\.0$", "", regex=True)
-	chromosomes = chromosomes.str.replace(r"^chr", "", case=False, regex=True).str.upper()
-	chromosomes = chromosomes.replace({"23": "X", "24": "Y"})
-	segments["chromosome"] = "chr" + chromosomes
+	segments["chromosome"] = normalize_chromosomes(segments["chromosome"], "Segments")
 	for column in ("start", "end", "segVal", "minor_cn"):
 		segments[column] = pd.to_numeric(segments[column], errors="raise")
 	valid_chromosomes = [f"chr{number}" for number in range(1, 23)] + ["chrX", "chrY"]
